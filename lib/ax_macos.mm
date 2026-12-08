@@ -124,6 +124,13 @@ std::optional<std::string> textAttr(Ctx& ctx, AXUIElementRef el, CFStringRef nam
   return s;
 }
 
+// Chrome reports HTML placeholders only as AXPlaceholderValue; never falls back to AXValue, which holds user input
+std::optional<std::string> labelOf(Ctx& ctx, AXUIElementRef el) {
+  if (auto t = textAttr(ctx, el, kAXTitleAttribute)) return t;
+  if (auto d = textAttr(ctx, el, kAXDescriptionAttribute)) return d;
+  return textAttr(ctx, el, kAXPlaceholderValueAttribute);
+}
+
 std::optional<bool> boolAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
   Ref v = copyAttr(ctx, el, name);
   if (!v) return std::nullopt;
@@ -209,9 +216,7 @@ ElementInfo describe(Ctx& ctx, AXUIElementRef el, const std::string& role, size_
   // Tab buttons are labelled with the page title, which can hold patient names
   bool labelled = controlRoles().count(role) && !(info.subrole && *info.subrole == "AXTabButton");
   if (labelled) {
-    auto label = textAttr(ctx, el, kAXTitleAttribute);
-    if (!label) label = textAttr(ctx, el, kAXDescriptionAttribute);
-    if (label) info.label = truncate(*label, labelMax);
+    if (auto label = labelOf(ctx, el)) info.label = truncate(*label, labelMax);
   }
   info.enabled = boolAttr(ctx, el, kAXEnabledAttribute).value_or(true);
   info.focused = boolAttr(ctx, el, kAXFocusedAttribute).value_or(false);
@@ -440,12 +445,13 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
 bool matches(Ctx& ctx, const Query& q, AXUIElementRef el, const std::string& role) {
   if (q.kind == Query::Kind::RoleLabel) {
     if (role != q.role) return false;
-    // Pages differ on whether the label lands in title or description
+    // Pages differ on whether the label lands in title, description or placeholder
     std::string want = trim(q.label);
-    auto title = textAttr(ctx, el, kAXTitleAttribute);
-    if (title && trim(*title) == want) return true;
-    auto desc = textAttr(ctx, el, kAXDescriptionAttribute);
-    return desc && trim(*desc) == want;
+    for (CFStringRef attr : {kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute}) {
+      auto text = textAttr(ctx, el, attr);
+      if (text && trim(*text) == want) return true;
+    }
+    return false;
   }
   auto id = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
   if (!id) return false;

@@ -245,6 +245,7 @@ ElementInfo describe(Session& s, IUIAutomationElement* el, const std::string& ro
   bool tabButton = t == UIA_TabItemControlTypeId;
   if (tabButton) info.subrole = "AXTabButton";
   if (auto id = autoIdOf(s, el)) info.id = truncate(*id, kLabelMax);
+  // WINDOWS-TODO: Chromium and Firefox expose HTML placeholders via UIA HelpText (unverified); add it as a label fallback
   // Tab labels are page titles, which can hold patient names
   if (controlRoles().count(role) && !tabButton) {
     if (auto label = nameOf(s, el)) info.label = truncate(*label, labelMax);
