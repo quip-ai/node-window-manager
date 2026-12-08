@@ -5,6 +5,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 
+#include <signal.h>
+
+#include <cerrno>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -226,8 +229,9 @@ struct App {
 
 Err openApp(int pid, App& app) {
   if (!AXIsProcessTrusted()) return Err::NotTrusted;
-  NSRunningApplication* running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-  if (!running || running.terminated) return Err::AppNotFound;
+  // kill(2) is safe on any thread; AppKit's running-application list is not reliable off the main thread.
+  // EPERM means the process exists but belongs to someone else.
+  if (kill(pid, 0) == -1 && errno == ESRCH) return Err::AppNotFound;
   AXUIElementRef el = AXUIElementCreateApplication(pid);
   if (!el) return Err::Failed;
   // On the app element this bounds every call into that app, so a hung browser returns an error

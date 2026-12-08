@@ -36,7 +36,14 @@ const time = async (label, p) => {
 
 async function waitFor(label, pred, seconds) {
   for (let i = 0; i < seconds * 4; i++) {
-    const o = await ax.axObserve(pid);
+    let o;
+    try {
+      o = await ax.axObserve(pid);
+    } catch (e) {
+      console.log(`${label}: axObserve rejected code=${e.code}, still polling`);
+      await sleep(250);
+      continue;
+    }
     if (pred(o)) {
       console.log(`${label}:`, JSON.stringify({ dialog: o.dialog, page: o.page, addr: o.addressBarUrl }));
       return o;
