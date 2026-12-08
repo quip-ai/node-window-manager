@@ -1,0 +1,638 @@
+// Accessibility sensor for browsers on macOS. Reads only the focused window and
+// any dialog windows. Page content is entered only for find/inventory, and only
+// controls are reported.
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Foundation/Foundation.h>
+
+#include <chrono>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ax_common.h"
+
+namespace ax {
+namespace native {
+namespace {
+
+constexpr int kMaxDepth = 40;
+constexpr int kMaxNodes = 20000;
+// A dialog window is tiny; a bigger tree means it is really a browser window
+constexpr int kDialogDepth = 8;
+constexpr int kDialogNodes = 120;
+constexpr float kMessagingTimeoutSec = 1.0f;
+constexpr size_t kLabelMax = 80;
+constexpr size_t kInventoryLabelMax = 40;
+
+// Owns one +1 CoreFoundation reference
+class Ref {
+ public:
+  Ref() = default;
+  explicit Ref(CFTypeRef p) : p_(p) {}
+  Ref(Ref&& o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+  Ref& operator=(Ref&& o) noexcept {
+    if (this != &o) {
+      reset();
+      p_ = o.p_;
+      o.p_ = nullptr;
+    }
+    return *this;
+  }
+  Ref(const Ref&) = delete;
+  Ref& operator=(const Ref&) = delete;
+  ~Ref() { reset(); }
+
+  static Ref retain(CFTypeRef p) {
+    if (p) CFRetain(p);
+    return Ref(p);
+  }
+  void reset() {
+    if (p_) CFRelease(p_);
+    p_ = nullptr;
+  }
+  CFTypeRef get() const { return p_; }
+  AXUIElementRef el() const { return static_cast<AXUIElementRef>(const_cast<void*>(p_)); }
+  explicit operator bool() const { return p_ != nullptr; }
+
+ private:
+  CFTypeRef p_ = nullptr;
+};
+
+struct Ctx {
+  bool timedOut = false;
+  bool apiDisabled = false;
+};
+
+struct Budget {
+  int nodes;
+  int depth;
+};
+
+Ref copyAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
+  CFTypeRef v = nullptr;
+  AXError e = AXUIElementCopyAttributeValue(el, name, &v);
+  if (e == kAXErrorCannotComplete) ctx.timedOut = true;
+  if (e == kAXErrorAPIDisabled) ctx.apiDisabled = true;
+  return e == kAXErrorSuccess ? Ref(v) : Ref();
+}
+
+std::string utf8(CFStringRef s) {
+  const char* fast = CFStringGetCStringPtr(s, kCFStringEncodingUTF8);
+  if (fast) return fast;
+  CFIndex size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+  std::string out(static_cast<size_t>(size), '\0');
+  if (!CFStringGetCString(s, &out[0], size, kCFStringEncodingUTF8)) return "";
+  out.resize(strlen(out.c_str()));
+  return out;
+}
+
+std::string truncate(const std::string& s, size_t max) {
+  if (s.size() <= max) return s;
+  size_t cut = max;
+  // Never split a UTF-8 sequence
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) cut--;
+  return s.substr(0, cut);
+}
+
+std::optional<std::string> asString(const Ref& v) {
+  if (!v) return std::nullopt;
+  CFTypeID t = CFGetTypeID(v.get());
+  if (t == CFStringGetTypeID()) return utf8(static_cast<CFStringRef>(v.get()));
+  if (t == CFURLGetTypeID()) {
+    CFStringRef s = CFURLGetString(static_cast<CFURLRef>(v.get()));
+    return s ? std::optional<std::string>(utf8(s)) : std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> strAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
+  return asString(copyAttr(ctx, el, name));
+}
+
+// Empty strings count as absent, for labels and ids
+std::optional<std::string> textAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
+  auto s = strAttr(ctx, el, name);
+  if (s && s->empty()) return std::nullopt;
+  return s;
+}
+
+std::optional<bool> boolAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
+  Ref v = copyAttr(ctx, el, name);
+  if (!v) return std::nullopt;
+  CFTypeID t = CFGetTypeID(v.get());
+  if (t == CFBooleanGetTypeID()) return CFBooleanGetValue(static_cast<CFBooleanRef>(v.get())) != 0;
+  if (t == CFNumberGetTypeID()) {
+    int n = 0;
+    CFNumberGetValue(static_cast<CFNumberRef>(v.get()), kCFNumberIntType, &n);
+    return n != 0;
+  }
+  return std::nullopt;
+}
+
+std::string roleOf(Ctx& ctx, AXUIElementRef el) { return strAttr(ctx, el, kAXRoleAttribute).value_or(""); }
+
+bool equal(const Ref& a, const Ref& b) { return a && b && CFEqual(a.get(), b.get()); }
+
+enum class Visit { Descend, Skip, Stop };
+using Path = std::vector<std::string>;
+using Visitor = std::function<Visit(AXUIElementRef el, const std::string& role, int depth, const Path& ancestors)>;
+
+// Returns false once the walk must stop everywhere (visitor stop, timeout, node budget)
+bool walkNode(Ctx& ctx, Budget& b, AXUIElementRef el, int depth, Path& path, const Visitor& visit) {
+  if (ctx.timedOut || b.nodes <= 0) return false;
+  if (depth > b.depth) return true;
+  b.nodes--;
+  std::string role = roleOf(ctx, el);
+  Visit v = visit(el, role, depth, path);
+  if (v == Visit::Stop) return false;
+  if (v == Visit::Skip) return true;
+
+  Ref kids = copyAttr(ctx, el, kAXChildrenAttribute);
+  if (!kids || CFGetTypeID(kids.get()) != CFArrayGetTypeID()) return !ctx.timedOut;
+  auto arr = static_cast<CFArrayRef>(kids.get());
+  path.push_back(role);
+  bool go = true;
+  for (CFIndex i = 0, n = CFArrayGetCount(arr); i < n && go; i++) {
+    go = walkNode(ctx, b, static_cast<AXUIElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(arr, i))), depth + 1,
+                  path, visit);
+  }
+  path.pop_back();
+  return go;
+}
+
+void walk(Ctx& ctx, Budget b, AXUIElementRef root, const Visitor& visit) {
+  Path path;
+  walkNode(ctx, b, root, 0, path, visit);
+}
+
+Budget fullBudget() { return {kMaxNodes, kMaxDepth}; }
+
+bool startsWith(const std::string& s, const std::string& prefix) { return s.compare(0, prefix.size(), prefix) == 0; }
+
+std::string trim(const std::string& s) {
+  size_t a = s.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos) return "";
+  return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+
+std::string lower(std::string s) {
+  for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+const std::set<std::string>& controlRoles() {
+  static const std::set<std::string> r = {"AXTextField", "AXTextArea", "AXPopUpButton", "AXComboBox", "AXButton",
+                                          "AXCheckBox",   "AXRadioButton", "AXMenuButton", "AXSearchField",
+                                          "AXIncrementor", "AXDateField", "AXSlider"};
+  return r;
+}
+
+// Containers that inventory lists but never labels
+const std::set<std::string>& inventoryOnlyRoles() {
+  static const std::set<std::string> r = {"AXTable", "AXList", "AXTabGroup", "AXForm"};
+  return r;
+}
+
+ElementInfo describe(Ctx& ctx, AXUIElementRef el, const std::string& role, size_t labelMax) {
+  ElementInfo info;
+  info.role = role;
+  info.subrole = textAttr(ctx, el, kAXSubroleAttribute);
+  if (auto id = textAttr(ctx, el, CFSTR("AXDOMIdentifier"))) info.id = truncate(*id, kLabelMax);
+  // Tab buttons are labelled with the page title, which can hold patient names
+  bool labelled = controlRoles().count(role) && !(info.subrole && *info.subrole == "AXTabButton");
+  if (labelled) {
+    auto label = textAttr(ctx, el, kAXTitleAttribute);
+    if (!label) label = textAttr(ctx, el, kAXDescriptionAttribute);
+    if (label) info.label = truncate(*label, labelMax);
+  }
+  info.enabled = boolAttr(ctx, el, kAXEnabledAttribute).value_or(true);
+  info.focused = boolAttr(ctx, el, kAXFocusedAttribute).value_or(false);
+  Ref value = copyAttr(ctx, el, kAXValueAttribute);
+  if (value && CFGetTypeID(value.get()) == CFStringGetTypeID()) {
+    info.valueLength = static_cast<int>(CFStringGetLength(static_cast<CFStringRef>(value.get())));
+  }
+  return info;
+}
+
+struct App {
+  Ref el;
+  Ctx ctx;
+};
+
+Err openApp(int pid, App& app) {
+  if (!AXIsProcessTrusted()) return Err::NotTrusted;
+  NSRunningApplication* running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  if (!running || running.terminated) return Err::AppNotFound;
+  AXUIElementRef el = AXUIElementCreateApplication(pid);
+  if (!el) return Err::Failed;
+  // On the app element this bounds every call into that app, so a hung browser returns an error
+  AXUIElementSetMessagingTimeout(el, kMessagingTimeoutSec);
+  app.el = Ref(el);
+  return Err::None;
+}
+
+Err ctxError(const Ctx& ctx) {
+  if (ctx.apiDisabled) return Err::NotTrusted;
+  if (ctx.timedOut) return Err::Timeout;
+  return Err::None;
+}
+
+// Buttons of one dialog, in tree order
+struct ButtonRec {
+  Ref el;
+  std::string ident;
+  std::string title;
+};
+
+struct DialogHit {
+  Dialog info;
+  Ref leave;
+  Ref stay;
+};
+
+bool isWindowChrome(const std::optional<std::string>& sub) {
+  return sub && (*sub == "AXCloseButton" || *sub == "AXMinimizeButton" || *sub == "AXZoomButton" ||
+                 *sub == "AXFullScreenButton");
+}
+
+void collectButtons(Ctx& ctx, Budget b, AXUIElementRef root, std::vector<ButtonRec>& out, bool* sawBrowserUi) {
+  walk(ctx, b, root, [&](AXUIElementRef el, const std::string& role, int, const Path&) {
+    if (sawBrowserUi && (role == "AXToolbar" || role == "AXWebArea")) {
+      *sawBrowserUi = true;
+      return Visit::Stop;
+    }
+    if (role == "AXButton" && !isWindowChrome(textAttr(ctx, el, kAXSubroleAttribute))) {
+      ButtonRec r;
+      r.ident = strAttr(ctx, el, CFSTR("AXIdentifier")).value_or("");
+      r.title = textAttr(ctx, el, kAXTitleAttribute).value_or(textAttr(ctx, el, kAXDescriptionAttribute).value_or(""));
+      r.el = Ref::retain(el);
+      out.push_back(std::move(r));
+    }
+    return Visit::Descend;
+  });
+}
+
+// Chrome: action-button-1/-2 are the first and cancel buttons whatever the locale, but a
+// JS confirm() uses the same ids, so the first button's English title tells them apart.
+// Firefox: the two buttons are told apart by English title only.
+DialogHit evaluateDialog(std::vector<ButtonRec>& buttons) {
+  DialogHit hit;
+  Ref chromeStay;
+  bool chromeLeave = false;
+  for (auto& b : buttons) {
+    std::string title = lower(b.title);
+    if (b.ident == "action-button-1" && (title == "leave" || title == "reload")) {
+      chromeLeave = true;
+      hit.leave = Ref::retain(b.el.get());
+    } else if (b.ident == "action-button-2") {
+      chromeStay = Ref::retain(b.el.get());
+    } else if (title == "leave page") {
+      hit.leave = Ref::retain(b.el.get());
+    } else if (title == "stay on page") {
+      hit.stay = Ref::retain(b.el.get());
+    }
+  }
+  if (chromeLeave && chromeStay) hit.stay = std::move(chromeStay);
+
+  if (hit.leave) {
+    hit.info.kind = DialogKind::Leave;
+    hit.info.hasLeave = true;
+    hit.info.hasStay = static_cast<bool>(hit.stay);
+  } else {
+    hit.info.kind = DialogKind::Other;
+    hit.leave.reset();
+    hit.stay.reset();
+  }
+  hit.info.buttonCount = static_cast<int>(buttons.size());
+  return hit;
+}
+
+enum class WinKind { Browser, Dialog };
+
+// A window counts as a dialog only when it is dialog-like by attributes and also small
+// and free of browser UI: Chrome reports its main window with a dialog subrole at times.
+WinKind classifyWindow(Ctx& ctx, AXUIElementRef win, DialogHit* dialogOut) {
+  auto sub = textAttr(ctx, win, kAXSubroleAttribute);
+  bool modal = boolAttr(ctx, win, CFSTR("AXModal")).value_or(false);
+  bool dialogLike = modal || (sub && (*sub == "AXDialog" || *sub == "AXSystemDialog" || *sub == "AXFloatingWindow" ||
+                                      *sub == "AXSheet"));
+  if (!dialogLike) return WinKind::Browser;
+
+  std::vector<ButtonRec> buttons;
+  bool sawBrowserUi = false;
+  collectButtons(ctx, {kDialogNodes, kDialogDepth}, win, buttons, &sawBrowserUi);
+  if (sawBrowserUi || buttons.empty()) return WinKind::Browser;
+  if (dialogOut) *dialogOut = evaluateDialog(buttons);
+  return WinKind::Dialog;
+}
+
+struct Primary {
+  Ref window;
+  bool visible = false;
+  Ref mainWeb;
+  Ref addressEl;
+  std::vector<DialogHit> dialogs;  // in-window dialogs and separate dialog windows
+};
+
+bool isPageUrl(const std::string& url) {
+  return startsWith(url, "http://") || startsWith(url, "https://") || startsWith(url, "view-source:http");
+}
+
+// Finds the focused browser window and any dialogs. Page content is never entered.
+Err scanApp(App& app, Primary& out, bool needBrowserUi) {
+  Ctx& ctx = app.ctx;
+  Ref windows = copyAttr(ctx, app.el.el(), kAXWindowsAttribute);
+  if (Err e = ctxError(ctx); e != Err::None) return e;
+  CFArrayRef list = windows && CFGetTypeID(windows.get()) == CFArrayGetTypeID() ? static_cast<CFArrayRef>(windows.get())
+                                                                               : nullptr;
+
+  Ref candidates[2] = {copyAttr(ctx, app.el.el(), kAXFocusedWindowAttribute),
+                       copyAttr(ctx, app.el.el(), kAXMainWindowAttribute)};
+  for (auto& c : candidates) {
+    if (!c || out.window) continue;
+    if (classifyWindow(ctx, c.el(), nullptr) == WinKind::Browser) out.window = Ref::retain(c.get());
+  }
+
+  if (list) {
+    for (CFIndex i = 0, n = CFArrayGetCount(list); i < n; i++) {
+      Ref w = Ref::retain(CFArrayGetValueAtIndex(list, i));
+      if (out.window && CFEqual(w.get(), out.window.get())) {
+        out.visible = !boolAttr(ctx, w.el(), kAXMinimizedAttribute).value_or(false);
+        continue;
+      }
+      DialogHit hit;
+      if (classifyWindow(ctx, w.el(), &hit) == WinKind::Dialog) out.dialogs.push_back(std::move(hit));
+    }
+  }
+  if (Err e = ctxError(ctx); e != Err::None) return e;
+  if (!out.window || !needBrowserUi) return Err::None;
+
+  Ref toolbarField;
+  Ref domIdField;
+  walk(ctx, fullBudget(), out.window.el(), [&](AXUIElementRef el, const std::string& role, int, const Path& path) {
+    if (role == "AXWebArea") {
+      auto domId = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
+      if (domId && *domId == "commonDialogWindow") {
+        std::vector<ButtonRec> buttons;
+        collectButtons(ctx, {kDialogNodes, kDialogDepth}, el, buttons, nullptr);
+        out.dialogs.push_back(evaluateDialog(buttons));
+      } else if (!out.mainWeb) {
+        auto url = strAttr(ctx, el, kAXURLAttribute);
+        if (url && isPageUrl(*url)) out.mainWeb = Ref::retain(el);
+      }
+      return Visit::Skip;
+    }
+    if (role == "AXTextField" || role == "AXComboBox") {
+      auto domId = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
+      if (domId && *domId == "urlbar-input") {
+        if (!domIdField) domIdField = Ref::retain(el);
+      } else if (role == "AXTextField" && !toolbarField) {
+        for (auto& a : path) {
+          if (a == "AXToolbar") {
+            toolbarField = Ref::retain(el);
+            break;
+          }
+        }
+      }
+    }
+    return Visit::Descend;
+  });
+  out.addressEl = domIdField ? std::move(domIdField) : std::move(toolbarField);
+  return ctxError(ctx);
+}
+
+struct GenState {
+  Ref last;
+  int gen = 0;
+};
+
+// The counter lives here because it must survive between observe calls
+int generationFor(int pid, const Ref& web) {
+  static std::mutex mu;
+  static auto* states = new std::map<int, GenState>();
+  std::lock_guard<std::mutex> lock(mu);
+  GenState& s = (*states)[pid];
+  if (!s.last || !CFEqual(s.last.get(), web.get())) {
+    s.last = Ref::retain(web.get());
+    s.gen += 1;
+  }
+  return s.gen;
+}
+
+const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
+  const DialogHit* other = nullptr;
+  for (auto& h : hits) {
+    if (h.info.kind == DialogKind::Leave) return &h;
+    if (!other) other = &h;
+  }
+  return other;
+}
+
+bool matches(Ctx& ctx, const Query& q, AXUIElementRef el, const std::string& role) {
+  if (q.kind == Query::Kind::RoleLabel) {
+    if (role != q.role) return false;
+    // Pages differ on whether the label lands in title or description
+    std::string want = trim(q.label);
+    auto title = textAttr(ctx, el, kAXTitleAttribute);
+    if (title && trim(*title) == want) return true;
+    auto desc = textAttr(ctx, el, kAXDescriptionAttribute);
+    return desc && trim(*desc) == want;
+  }
+  auto id = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
+  if (!id) return false;
+  return q.kind == Query::Kind::Id ? *id == q.id : startsWith(*id, q.id);
+}
+
+struct Match {
+  Ref el;
+  ElementInfo info;
+};
+
+// Searches only inside the main web area
+Err findIn(App& app, const Query& q, size_t limit, std::vector<Match>& out) {
+  Primary p;
+  if (Err e = scanApp(app, p, true); e != Err::None) return e;
+  if (!p.window) return Err::NoWindow;
+  if (p.mainWeb) {
+    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
+      if (matches(app.ctx, q, el, role)) {
+        out.push_back({Ref::retain(el), describe(app.ctx, el, role, kLabelMax)});
+        if (out.size() >= limit) return Visit::Stop;
+      }
+      return Visit::Descend;
+    });
+  }
+  return ctxError(app.ctx);
+}
+
+bool focusedIs(App& app, const Ref& el) {
+  Ref f = copyAttr(app.ctx, app.el.el(), kAXFocusedUIElementAttribute);
+  return equal(f, el);
+}
+
+template <typename F>
+Err guarded(F f) {
+  @autoreleasepool {
+    return f();
+  }
+}
+
+}  // namespace
+
+bool isTrusted() { return AXIsProcessTrusted(); }
+
+Err observe(int pid, Observation& out) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    Ctx& ctx = app.ctx;
+    out.frontmost = boolAttr(ctx, app.el.el(), kAXFrontmostAttribute).value_or(false);
+
+    Primary p;
+    if (Err e = scanApp(app, p, true); e != Err::None) return e;
+    out.windowVisible = p.window && p.visible;
+    if (const DialogHit* d = pickDialog(p.dialogs)) out.dialog = d->info;
+
+    if (p.addressEl) {
+      if (auto v = strAttr(ctx, p.addressEl.el(), kAXValueAttribute)) out.addressBarUrl = *v;
+    }
+    if (p.mainWeb) {
+      Page page;
+      page.url = strAttr(ctx, p.mainWeb.el(), kAXURLAttribute).value_or("");
+      // Chrome puts the title in AXTitle, Firefox in AXDescription
+      page.title = textAttr(ctx, p.mainWeb.el(), kAXTitleAttribute)
+                       .value_or(textAttr(ctx, p.mainWeb.el(), kAXDescriptionAttribute).value_or(""));
+      page.loaded = boolAttr(ctx, p.mainWeb.el(), CFSTR("AXLoaded")).value_or(false);
+      page.busy = boolAttr(ctx, p.mainWeb.el(), CFSTR("AXElementBusy")).value_or(false);
+      page.generation = generationFor(pid, p.mainWeb);
+      out.page = page;
+    }
+
+    Ref focused = copyAttr(ctx, app.el.el(), kAXFocusedUIElementAttribute);
+    if (focused) out.focused = describe(ctx, focused.el(), roleOf(ctx, focused.el()), kLabelMax);
+    return ctxError(ctx);
+  });
+}
+
+Err find(int pid, const Query& q, std::vector<ElementInfo>& out) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    std::vector<Match> matches;
+    if (Err e = findIn(app, q, 200, matches); e != Err::None) return e;
+    for (auto& m : matches) out.push_back(m.info);
+    return Err::None;
+  });
+}
+
+Err focus(int pid, const Query& q, bool& focusedMatches) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    std::vector<Match> found;
+    if (Err e = findIn(app, q, 2, found); e != Err::None) return e;
+    if (found.empty()) return Err::NotFound;
+    if (found.size() > 1) return Err::Ambiguous;
+    AXError r = AXUIElementSetAttributeValue(found[0].el.el(), kAXFocusedAttribute, kCFBooleanTrue);
+    if (r == kAXErrorCannotComplete) return Err::Timeout;
+    if (r != kAXErrorSuccess) return Err::Failed;
+    // Focus lands asynchronously in the browser
+    for (int i = 0; i < 10 && !focusedMatches; i++) {
+      focusedMatches = focusedIs(app, found[0].el);
+      if (!focusedMatches) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    return ctxError(app.ctx);
+  });
+}
+
+Err focusDocument(int pid, bool& focusedMatches) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    Primary p;
+    if (Err e = scanApp(app, p, true); e != Err::None) return e;
+    if (!p.window) return Err::NoWindow;
+    if (!p.mainWeb) return Err::NotFound;
+    AXError r = AXUIElementSetAttributeValue(p.mainWeb.el(), kAXFocusedAttribute, kCFBooleanTrue);
+    if (r == kAXErrorCannotComplete) return Err::Timeout;
+    if (r != kAXErrorSuccess) return Err::Failed;
+    for (int i = 0; i < 10 && !focusedMatches; i++) {
+      Ref f = copyAttr(app.ctx, app.el.el(), kAXFocusedUIElementAttribute);
+      // Focus may land on the web area or on a descendant of it
+      for (int up = 0; f && up < kMaxDepth && !focusedMatches; up++) {
+        focusedMatches = equal(f, p.mainWeb);
+        f = copyAttr(app.ctx, f.el(), kAXParentAttribute);
+      }
+      if (!focusedMatches) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    return ctxError(app.ctx);
+  });
+}
+
+Err readValue(int pid, const Query& q, std::optional<std::string>& value) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    std::vector<Match> found;
+    if (Err e = findIn(app, q, 2, found); e != Err::None) return e;
+    if (found.empty()) return Err::NotFound;
+    if (found.size() > 1) return Err::Ambiguous;
+    value = strAttr(app.ctx, found[0].el.el(), kAXValueAttribute);
+    return ctxError(app.ctx);
+  });
+}
+
+Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    Primary p;
+    if (Err e = scanApp(app, p, true); e != Err::None) return e;
+    const DialogHit* d = pickDialog(p.dialogs);
+    // Only the browser's own leave dialog is ever pressed
+    if (!d || d->info.kind != DialogKind::Leave) return Err::NotFound;
+    const Ref& button = which == DialogButton::Leave ? d->leave : d->stay;
+    if (!button) return Err::NotFound;
+    AXError r = AXUIElementPerformAction(button.el(), kAXPressAction);
+    if (r == kAXErrorCannotComplete) return Err::Timeout;
+    pressed = r == kAXErrorSuccess;
+    return Err::None;
+  });
+}
+
+Err inventory(int pid, std::vector<ElementInfo>& out) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    Primary p;
+    if (Err e = scanApp(app, p, true); e != Err::None) return e;
+    if (!p.window) return Err::NoWindow;
+    if (!p.mainWeb) return Err::NotFound;
+    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int depth, const Path&) {
+      bool control = controlRoles().count(role) > 0;
+      if (!control && !inventoryOnlyRoles().count(role)) return Visit::Descend;
+      ElementInfo info = describe(app.ctx, el, role, kInventoryLabelMax);
+      info.depth = depth;
+      out.push_back(std::move(info));
+      return Visit::Descend;
+    });
+    return ctxError(app.ctx);
+  });
+}
+
+Err setManualAccessibility(int pid, int& axError) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    axError = static_cast<int>(AXUIElementSetAttributeValue(app.el.el(), CFSTR("AXManualAccessibility"), kCFBooleanTrue));
+    return Err::None;
+  });
+}
+
+}  // namespace native
+}  // namespace ax

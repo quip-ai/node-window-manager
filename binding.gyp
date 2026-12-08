@@ -6,10 +6,11 @@
       "cflags_cc!": [ "-fno-exceptions" ],
       "conditions":[
         ["OS=='win'", {
-      	  "sources": [ "lib/windows.cc" ]
+      	  "sources": [ "lib/windows.cc", "lib/ax_binding.cc", "lib/ax_windows.cc" ],
+          "libraries": [ "-loleaut32.lib", "-lole32.lib", "-ldwmapi.lib" ]
       	}],
         ["OS=='mac'", {
-      	  "sources": [ "lib/macos.mm" ],
+      	  "sources": [ "lib/macos.mm", "lib/ax_binding.cc", "lib/ax_macos.mm" ],
           "libraries": [ '-framework AppKit', '-framework ApplicationServices' ]
       	}]
       ], 

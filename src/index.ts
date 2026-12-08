@@ -4,6 +4,7 @@ import { platform } from "os";
 import { Monitor } from "./classes/monitor";
 import { EmptyMonitor } from "./classes/empty-monitor";
 import { resolve } from 'path';
+import { createAx } from "./ax";
 
 let addon: any;
 
@@ -94,4 +95,7 @@ class WindowManager extends EventEmitter {
 
 const windowManager = new WindowManager();
 
-export { windowManager, Window, addon };
+const ax = createAx(addon);
+
+export { windowManager, Window, addon, ax };
+export * from "./ax";
