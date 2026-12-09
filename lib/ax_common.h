@@ -28,6 +28,7 @@ inline const char* errCode(Err e) {
 
 // Anchored: the nth (1 = nearest) element matching role (and label, when hasLabel)
 // that precedes the one element whose id is anchorId, in document order.
+// labelPrefix: label holds a prefix instead of the whole label (RoleLabel, Anchored).
 struct Query {
   enum class Kind { Id, IdPrefix, RoleLabel, Anchored };
   Kind kind = Kind::Id;
@@ -35,6 +36,7 @@ struct Query {
   std::string role;      // RoleLabel, Anchored
   std::string label;     // RoleLabel, Anchored when hasLabel
   bool hasLabel = false;  // Anchored
+  bool labelPrefix = false;  // RoleLabel, Anchored
   std::string anchorId;  // Anchored
   int nth = 1;           // Anchored
 };

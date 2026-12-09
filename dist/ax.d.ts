@@ -43,9 +43,12 @@ export interface IAxObservation {
 }
 /**
  * - `{ id }` / `{ idPrefix }`: HTML id (prefix) match.
- * - `{ role, label }`: role plus control label (title, then description, then placeholder).
- * - Anchored `{ role, label?, before: { id }, nth }`: walking the main web area in document
- *   (pre-order) order, the nth element (1 = nearest) matching role (and label, if given) that
+ * - `{ role, label }`: role plus control label (title, then description, then placeholder),
+ *   compared trimmed and whole. `{ role, labelPrefix }`: the trimmed label starts with the
+ *   trimmed prefix, for labels with trailing state (an open dropdown's options, a weekday).
+ *   Blank prefixes reject `failed`; `label` and `labelPrefix` can't be combined.
+ * - Anchored `{ role, label? | labelPrefix?, before: { id }, nth }`: walking the main web area in
+ *   document (pre-order) order, the nth element (1 = nearest) matching role (and label, if given) that
  *   precedes the one element whose id is `before.id`. Picks one of several identical elements
  *   by position, e.g. the unlabelled units field of a row: the 2nd AXTextField before that
  *   row's remove button.
@@ -55,12 +58,13 @@ export interface IAxObservation {
  *   role or id, extra id/idPrefix keys) rejects `failed`. Windows: UIA control-view order,
  *   label matches the UIA Name only.
  */
-export declare type AxQuery = AxIdQuery | AxIdPrefixQuery | AxRoleLabelQuery | AxAnchoredQuery;
+export declare type AxQuery = AxIdQuery | AxIdPrefixQuery | AxRoleLabelQuery | AxRoleLabelPrefixQuery | AxAnchoredQuery | AxAnchoredPrefixQuery;
 export interface AxIdQuery {
     id: string;
     idPrefix?: never;
     role?: never;
     label?: never;
+    labelPrefix?: never;
     before?: never;
     nth?: never;
 }
@@ -69,12 +73,23 @@ export interface AxIdPrefixQuery {
     id?: never;
     role?: never;
     label?: never;
+    labelPrefix?: never;
     before?: never;
     nth?: never;
 }
 export interface AxRoleLabelQuery {
     role: string;
     label: string;
+    labelPrefix?: never;
+    id?: never;
+    idPrefix?: never;
+    before?: never;
+    nth?: never;
+}
+export interface AxRoleLabelPrefixQuery {
+    role: string;
+    labelPrefix: string;
+    label?: never;
     id?: never;
     idPrefix?: never;
     before?: never;
@@ -83,10 +98,22 @@ export interface AxRoleLabelQuery {
 export interface AxAnchoredQuery {
     role: string;
     label?: string;
+    labelPrefix?: never;
     before: {
         id: string;
     };
     /** Integer >= 1; 1 is the nearest preceding match */
+    nth: number;
+    id?: never;
+    idPrefix?: never;
+}
+export interface AxAnchoredPrefixQuery {
+    role: string;
+    labelPrefix: string;
+    label?: never;
+    before: {
+        id: string;
+    };
     nth: number;
     id?: never;
     idPrefix?: never;

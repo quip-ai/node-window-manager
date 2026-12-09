@@ -127,6 +127,29 @@ bool readPid(const Napi::CallbackInfo& info, int& pid) {
 // Far above the node budget, so no real page has that many matches before one anchor
 constexpr double kMaxNth = 1000000;
 
+// An empty or blank prefix would match every element
+bool isBlank(const std::string& s) { return s.find_first_not_of(" \t\r\n") == std::string::npos; }
+
+// Reads label or labelPrefix (never both) into q.label; found is false when neither is present
+bool readLabel(const Napi::Object& o, Query& q, bool& found) {
+  auto label = o.Get("label");
+  auto prefix = o.Get("labelPrefix");
+  found = false;
+  if (!label.IsUndefined() && !prefix.IsUndefined()) return false;
+  if (!label.IsUndefined()) {
+    if (!label.IsString()) return false;
+    q.label = label.As<Napi::String>().Utf8Value();
+    found = true;
+  } else if (!prefix.IsUndefined()) {
+    if (!prefix.IsString()) return false;
+    q.label = prefix.As<Napi::String>().Utf8Value();
+    if (isBlank(q.label)) return false;
+    q.labelPrefix = true;
+    found = true;
+  }
+  return true;
+}
+
 bool readAnchored(const Napi::Object& o, Query& q) {
   auto str = [&](const Napi::Value& x, std::string& out) {
     if (!x.IsString()) return false;
@@ -137,11 +160,7 @@ bool readAnchored(const Napi::Object& o, Query& q) {
   if (!o.Get("id").IsUndefined() || !o.Get("idPrefix").IsUndefined()) return false;
   q.kind = Query::Kind::Anchored;
   if (!str(o.Get("role"), q.role) || q.role.empty()) return false;
-  auto label = o.Get("label");
-  if (!label.IsUndefined()) {
-    if (!str(label, q.label)) return false;
-    q.hasLabel = true;
-  }
+  if (!readLabel(o, q, q.hasLabel)) return false;
   auto before = o.Get("before");
   if (!before.IsObject() || !str(before.As<Napi::Object>().Get("id"), q.anchorId) || q.anchorId.empty()) return false;
   auto nth = o.Get("nth");
@@ -170,7 +189,8 @@ bool readQuery(const Napi::Value& v, Query& q) {
     q.kind = Query::Kind::IdPrefix;
     return !q.id.empty();
   }
-  if (str("role", q.role) && str("label", q.label)) {
+  bool hasLabel = false;
+  if (str("role", q.role) && readLabel(o, q, hasLabel) && hasLabel) {
     q.kind = Query::Kind::RoleLabel;
     return !q.role.empty();
   }

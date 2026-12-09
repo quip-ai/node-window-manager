@@ -322,21 +322,27 @@ DialogHit evaluateDialog(std::vector<ButtonRec>& buttons) {
   return hit;
 }
 
-enum class WinKind { Browser, Dialog };
+// Ignored: a non-modal dialog-like window (extension or password-manager bubble). It is
+// neither the browser window nor a dialog that blocks the page.
+enum class WinKind { Browser, Dialog, Ignored };
 
-// A window counts as a dialog only when it is dialog-like by attributes and also small
-// and free of browser UI: Chrome reports its main window with a dialog subrole at times.
+// A window counts as a dialog only when it is modal, small and free of browser UI: Chrome
+// reports its main window with a dialog subrole at times, and its non-modal bubbles use
+// the same subrole as the real leave dialog.
 WinKind classifyWindow(Ctx& ctx, AXUIElementRef win, DialogHit* dialogOut) {
   auto sub = textAttr(ctx, win, kAXSubroleAttribute);
   bool modal = boolAttr(ctx, win, CFSTR("AXModal")).value_or(false);
   bool dialogLike = modal || (sub && (*sub == "AXDialog" || *sub == "AXSystemDialog" || *sub == "AXFloatingWindow" ||
                                       *sub == "AXSheet"));
   if (!dialogLike) return WinKind::Browser;
+  if (!modal && sub && *sub == "AXFloatingWindow") return WinKind::Ignored;
 
   std::vector<ButtonRec> buttons;
   bool sawBrowserUi = false;
   collectButtons(ctx, {kDialogNodes, kDialogDepth}, win, buttons, &sawBrowserUi);
-  if (sawBrowserUi || buttons.empty()) return WinKind::Browser;
+  if (sawBrowserUi) return WinKind::Browser;
+  if (!modal) return WinKind::Ignored;
+  if (buttons.empty()) return WinKind::Browser;
   if (dialogOut) *dialogOut = evaluateDialog(buttons);
   return WinKind::Dialog;
 }
@@ -444,17 +450,20 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
 }
 
 // Pages differ on whether the label lands in title, description or placeholder
-bool labelEquals(Ctx& ctx, AXUIElementRef el, const std::string& label) {
-  std::string want = trim(label);
+// A prefix tolerates labels that carry trailing state, such as an open dropdown's options or a changing weekday
+bool labelMatches(Ctx& ctx, AXUIElementRef el, const Query& q) {
+  std::string want = trim(q.label);
   for (CFStringRef attr : {kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute}) {
     auto text = textAttr(ctx, el, attr);
-    if (text && trim(*text) == want) return true;
+    if (!text) continue;
+    std::string have = trim(*text);
+    if (q.labelPrefix ? startsWith(have, want) : have == want) return true;
   }
   return false;
 }
 
 bool matches(Ctx& ctx, const Query& q, AXUIElementRef el, const std::string& role) {
-  if (q.kind == Query::Kind::RoleLabel) return role == q.role && labelEquals(ctx, el, q.label);
+  if (q.kind == Query::Kind::RoleLabel) return role == q.role && labelMatches(ctx, el, q);
   auto id = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
   if (!id) return false;
   return q.kind == Query::Kind::Id ? *id == q.id : startsWith(*id, q.id);
@@ -479,7 +488,7 @@ Err findAnchored(App& app, const Primary& p, const Query& q, std::vector<Match>&
         if (recent.size() == static_cast<size_t>(q.nth)) picked = Ref::retain(recent.front().get());
         return Visit::Descend;
       }
-      if (anchors == 0 && role == q.role && (!q.hasLabel || labelEquals(app.ctx, el, q.label))) {
+      if (anchors == 0 && role == q.role && (!q.hasLabel || labelMatches(app.ctx, el, q))) {
         recent.push_back(Ref::retain(el));
         if (recent.size() > static_cast<size_t>(q.nth)) recent.pop_front();
       }

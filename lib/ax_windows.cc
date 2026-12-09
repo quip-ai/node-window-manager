@@ -523,11 +523,19 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
   return other;
 }
 
+// A prefix tolerates names that carry trailing state
+bool labelMatches(Session& s, IUIAutomationElement* el, const Query& q) {
+  auto name = nameOf(s, el);
+  if (!name) return false;
+  std::string have = trim(*name);
+  std::string want = trim(q.label);
+  return q.labelPrefix ? startsWith(have, want) : have == want;
+}
+
 bool matches(Session& s, const Query& q, IUIAutomationElement* el, const std::string& role) {
   if (q.kind == Query::Kind::RoleLabel) {
     if (!roleMatches(q.role, role)) return false;
-    auto name = nameOf(s, el);
-    return name && trim(*name) == trim(q.label);
+    return labelMatches(s, el, q);
   }
   auto id = autoIdOf(s, el);
   if (!id) return false;
@@ -554,10 +562,7 @@ Err findAnchored(Session& s, const Primary& p, const Query& q, std::vector<Match
         return Visit::Descend;
       }
       if (anchors == 0 && roleMatches(q.role, role)) {
-        if (q.hasLabel) {
-          auto name = nameOf(s, el.Get());
-          if (!name || trim(*name) != trim(q.label)) return Visit::Descend;
-        }
+        if (q.hasLabel && !labelMatches(s, el.Get(), q)) return Visit::Descend;
         recent.push_back(el);
         if (recent.size() > static_cast<size_t>(q.nth)) recent.pop_front();
       }
