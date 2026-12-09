@@ -53,10 +53,59 @@ export interface IAxObservation {
   focused: IAxElementInfo | null;
 }
 
-export type AxQuery =
-  | { id: string }
-  | { idPrefix: string }
-  | { role: string; label: string };
+/**
+ * - `{ id }` / `{ idPrefix }`: HTML id (prefix) match.
+ * - `{ role, label }`: role plus control label (title, then description, then placeholder).
+ * - Anchored `{ role, label?, before: { id }, nth }`: walking the main web area in document
+ *   (pre-order) order, the nth element (1 = nearest) matching role (and label, if given) that
+ *   precedes the one element whose id is `before.id`. Picks one of several identical elements
+ *   by position, e.g. the unlabelled units field of a row: the 2nd AXTextField before that
+ *   row's remove button.
+ *   The anchor must match exactly one element: none rejects `not_found`, several reject
+ *   `ambiguous`. Fewer than `nth` matches before the anchor rejects `not_found` (axFind
+ *   included, so it never resolves []). A malformed query (nth not an integer >= 1, empty
+ *   role or id, extra id/idPrefix keys) rejects `failed`. Windows: UIA control-view order,
+ *   label matches the UIA Name only.
+ */
+export type AxQuery = AxIdQuery | AxIdPrefixQuery | AxRoleLabelQuery | AxAnchoredQuery;
+
+// The `?: never` members make mixed queries a type error
+export interface AxIdQuery {
+  id: string;
+  idPrefix?: never;
+  role?: never;
+  label?: never;
+  before?: never;
+  nth?: never;
+}
+
+export interface AxIdPrefixQuery {
+  idPrefix: string;
+  id?: never;
+  role?: never;
+  label?: never;
+  before?: never;
+  nth?: never;
+}
+
+export interface AxRoleLabelQuery {
+  role: string;
+  label: string;
+  id?: never;
+  idPrefix?: never;
+  before?: never;
+  nth?: never;
+}
+
+export interface AxAnchoredQuery {
+  role: string;
+  label?: string;
+  before: { id: string };
+  /** Integer >= 1; 1 is the nearest preceding match */
+  nth: number;
+  id?: never;
+  idPrefix?: never;
+}
 
 export interface IAxManualAccessibilityResult {
   ok: boolean;
@@ -67,7 +116,7 @@ export interface IAxManualAccessibilityResult {
 export interface IAx {
   axIsTrusted(): Promise<boolean>;
   axObserve(pid: number): Promise<IAxObservation>;
-  /** Every match in document order, so duplicate ids are visible; [] when none */
+  /** Every match in document order, so duplicate ids are visible; [] when none. An anchored query resolves at most one element and rejects instead of resolving [] (see AxQuery). */
   axFind(pid: number, query: AxQuery): Promise<IAxElementInfo[]>;
   /** Resolves true when the focused element is then the queried one. Rejects `ambiguous` if the query matches several elements. */
   axFocus(pid: number, query: AxQuery): Promise<boolean>;

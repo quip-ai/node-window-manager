@@ -1,3 +1,4 @@
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <napi.h>
@@ -123,9 +124,38 @@ bool readPid(const Napi::CallbackInfo& info, int& pid) {
   return pid > 0;
 }
 
+// Far above the node budget, so no real page has that many matches before one anchor
+constexpr double kMaxNth = 1000000;
+
+bool readAnchored(const Napi::Object& o, Query& q) {
+  auto str = [&](const Napi::Value& x, std::string& out) {
+    if (!x.IsString()) return false;
+    out = x.As<Napi::String>().Utf8Value();
+    return true;
+  };
+  // A mixed query would silently ignore half of it
+  if (!o.Get("id").IsUndefined() || !o.Get("idPrefix").IsUndefined()) return false;
+  q.kind = Query::Kind::Anchored;
+  if (!str(o.Get("role"), q.role) || q.role.empty()) return false;
+  auto label = o.Get("label");
+  if (!label.IsUndefined()) {
+    if (!str(label, q.label)) return false;
+    q.hasLabel = true;
+  }
+  auto before = o.Get("before");
+  if (!before.IsObject() || !str(before.As<Napi::Object>().Get("id"), q.anchorId) || q.anchorId.empty()) return false;
+  auto nth = o.Get("nth");
+  if (!nth.IsNumber()) return false;
+  double n = nth.As<Napi::Number>().DoubleValue();
+  if (n != std::floor(n) || n < 1 || n > kMaxNth) return false;
+  q.nth = static_cast<int>(n);
+  return true;
+}
+
 bool readQuery(const Napi::Value& v, Query& q) {
   if (!v.IsObject()) return false;
   auto o = v.As<Napi::Object>();
+  if (!o.Get("before").IsUndefined()) return readAnchored(o, q);
   auto str = [&](const char* k, std::string& out) {
     auto x = o.Get(k);
     if (!x.IsString()) return false;

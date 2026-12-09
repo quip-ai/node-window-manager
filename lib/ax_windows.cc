@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -538,10 +539,44 @@ struct Match {
   ElementInfo info;
 };
 
+// One pre-order pass over the control view: keeps the last nth candidates, snapshots the nth-nearest when the
+// anchor shows up, and keeps walking only to catch a second anchor
+Err findAnchored(Session& s, const Primary& p, const Query& q, std::vector<Match>& out) {
+  std::deque<Elem> recent;
+  Elem picked;
+  int anchors = 0;
+  if (p.mainDoc) {
+    walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
+      auto id = autoIdOf(s, el.Get());
+      if (id && *id == q.anchorId) {
+        if (++anchors > 1) return Visit::Stop;
+        if (recent.size() == static_cast<size_t>(q.nth)) picked = recent.front();
+        return Visit::Descend;
+      }
+      if (anchors == 0 && roleMatches(q.role, role)) {
+        if (q.hasLabel) {
+          auto name = nameOf(s, el.Get());
+          if (!name || trim(*name) != trim(q.label)) return Visit::Descend;
+        }
+        recent.push_back(el);
+        if (recent.size() > static_cast<size_t>(q.nth)) recent.pop_front();
+      }
+      return Visit::Descend;
+    });
+  }
+  if (Err e = sessionError(s); e != Err::None) return e;
+  if (anchors == 0) return Err::NotFound;
+  if (anchors > 1) return Err::Ambiguous;
+  if (!picked) return Err::NotFound;
+  out.push_back({picked, describe(s, picked.Get(), roleOf(s, picked.Get()), kLabelMax)});
+  return sessionError(s);
+}
+
 Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>& out) {
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   if (!p.hwnd) return Err::NoWindow;
+  if (q.kind == Query::Kind::Anchored) return findAnchored(s, p, q, out);
   if (p.mainDoc) {
     walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
       if (matches(s, q, el.Get(), role)) {

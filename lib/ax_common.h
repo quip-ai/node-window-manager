@@ -9,8 +9,9 @@
 namespace ax {
 
 // Stable strings that reach JS as Error.code. Never carry element text.
-// Ambiguous: a focus or read query matched more than one element (HTML ids can repeat).
-enum class Err { None, NotTrusted, AppNotFound, NoWindow, Timeout, NotFound, Ambiguous, Failed };
+// Ambiguous: a focus or read query matched more than one element (HTML ids can repeat),
+// or an anchored query's anchor did.
+enum class Err { None, NotTrusted, AppNotFound, NoWindow, Timeout, NotFound, Ambiguous, Unsupported, Failed };
 
 inline const char* errCode(Err e) {
   switch (e) {
@@ -20,16 +21,22 @@ inline const char* errCode(Err e) {
     case Err::Timeout: return "timeout";
     case Err::NotFound: return "not_found";
     case Err::Ambiguous: return "ambiguous";
+    case Err::Unsupported: return "unsupported";
     default: return "failed";
   }
 }
 
+// Anchored: the nth (1 = nearest) element matching role (and label, when hasLabel)
+// that precedes the one element whose id is anchorId, in document order.
 struct Query {
-  enum class Kind { Id, IdPrefix, RoleLabel };
+  enum class Kind { Id, IdPrefix, RoleLabel, Anchored };
   Kind kind = Kind::Id;
-  std::string id;     // Id, IdPrefix
-  std::string role;   // RoleLabel
-  std::string label;  // RoleLabel
+  std::string id;        // Id, IdPrefix
+  std::string role;      // RoleLabel, Anchored
+  std::string label;     // RoleLabel, Anchored when hasLabel
+  bool hasLabel = false;  // Anchored
+  std::string anchorId;  // Anchored
+  int nth = 1;           // Anchored
 };
 
 struct ElementInfo {

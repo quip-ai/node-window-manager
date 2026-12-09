@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -442,17 +443,18 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
   return other;
 }
 
-bool matches(Ctx& ctx, const Query& q, AXUIElementRef el, const std::string& role) {
-  if (q.kind == Query::Kind::RoleLabel) {
-    if (role != q.role) return false;
-    // Pages differ on whether the label lands in title, description or placeholder
-    std::string want = trim(q.label);
-    for (CFStringRef attr : {kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute}) {
-      auto text = textAttr(ctx, el, attr);
-      if (text && trim(*text) == want) return true;
-    }
-    return false;
+// Pages differ on whether the label lands in title, description or placeholder
+bool labelEquals(Ctx& ctx, AXUIElementRef el, const std::string& label) {
+  std::string want = trim(label);
+  for (CFStringRef attr : {kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute}) {
+    auto text = textAttr(ctx, el, attr);
+    if (text && trim(*text) == want) return true;
   }
+  return false;
+}
+
+bool matches(Ctx& ctx, const Query& q, AXUIElementRef el, const std::string& role) {
+  if (q.kind == Query::Kind::RoleLabel) return role == q.role && labelEquals(ctx, el, q.label);
   auto id = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
   if (!id) return false;
   return q.kind == Query::Kind::Id ? *id == q.id : startsWith(*id, q.id);
@@ -463,11 +465,41 @@ struct Match {
   ElementInfo info;
 };
 
+// One pre-order pass: keeps the last nth candidates, snapshots the nth-nearest when the anchor shows up,
+// and keeps walking only to catch a second anchor
+Err findAnchored(App& app, const Primary& p, const Query& q, std::vector<Match>& out) {
+  std::deque<Ref> recent;
+  Ref picked;
+  int anchors = 0;
+  if (p.mainWeb) {
+    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
+      auto id = textAttr(app.ctx, el, CFSTR("AXDOMIdentifier"));
+      if (id && *id == q.anchorId) {
+        if (++anchors > 1) return Visit::Stop;
+        if (recent.size() == static_cast<size_t>(q.nth)) picked = Ref::retain(recent.front().get());
+        return Visit::Descend;
+      }
+      if (anchors == 0 && role == q.role && (!q.hasLabel || labelEquals(app.ctx, el, q.label))) {
+        recent.push_back(Ref::retain(el));
+        if (recent.size() > static_cast<size_t>(q.nth)) recent.pop_front();
+      }
+      return Visit::Descend;
+    });
+  }
+  if (Err e = ctxError(app.ctx); e != Err::None) return e;
+  if (anchors == 0) return Err::NotFound;
+  if (anchors > 1) return Err::Ambiguous;
+  if (!picked) return Err::NotFound;
+  out.push_back({Ref::retain(picked.get()), describe(app.ctx, picked.el(), q.role, kLabelMax)});
+  return ctxError(app.ctx);
+}
+
 // Searches only inside the main web area
 Err findIn(App& app, const Query& q, size_t limit, std::vector<Match>& out) {
   Primary p;
   if (Err e = scanApp(app, p, true); e != Err::None) return e;
   if (!p.window) return Err::NoWindow;
+  if (q.kind == Query::Kind::Anchored) return findAnchored(app, p, q, out);
   if (p.mainWeb) {
     walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
       if (matches(app.ctx, q, el, role)) {
