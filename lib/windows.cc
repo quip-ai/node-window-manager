@@ -6,6 +6,10 @@
 #include <string>
 #include <windows.h>
 
+namespace ax {
+void Register (Napi::Env env, Napi::Object exports);
+}
+
 typedef int (__stdcall* lp_GetScaleFactorForMonitor) (HMONITOR, DEVICE_SCALE_FACTOR*);
 
 struct Process {
@@ -419,6 +423,7 @@ Napi::Object Init (Napi::Env env, Napi::Object exports) {
     exports.Set (Napi::String::New (env, "getMonitors"), Napi::Function::New (env, getMonitors));
     exports.Set (Napi::String::New (env, "createProcess"), Napi::Function::New (env, createProcess));
     exports.Set (Napi::String::New (env, "getProcessMainWindow"), Napi::Function::New (env, getProcessMainWindow));
+    ax::Register (env, exports);
 
     return exports;
 }
