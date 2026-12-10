@@ -29,7 +29,11 @@ constexpr int kMaxNodes = 20000;
 // A dialog window is tiny; a bigger tree means it is really a browser window
 constexpr int kDialogDepth = 8;
 constexpr int kDialogNodes = 120;
+// Per AX message; AX only applies it to the element it is set on, so copyAttr sets it on
+// every element it hands out
 constexpr float kMessagingTimeoutSec = 1.0f;
+// Whole call, so a slow-but-answering browser can't stretch a walk out over minutes
+constexpr auto kCallDeadline = std::chrono::milliseconds(5000);
 constexpr size_t kLabelMax = 80;
 constexpr size_t kInventoryLabelMax = 40;
 
@@ -70,19 +74,42 @@ class Ref {
 struct Ctx {
   bool timedOut = false;
   bool apiDisabled = false;
+  std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kCallDeadline;
 };
+
+// Once timed out, every later AX call is skipped so the call unwinds without more IPC
+bool expired(Ctx& ctx) {
+  if (!ctx.timedOut && std::chrono::steady_clock::now() > ctx.deadline) ctx.timedOut = true;
+  return ctx.timedOut;
+}
 
 struct Budget {
   int nodes;
   int depth;
+  bool truncated = false;
 };
 
+void bound(CFTypeRef v) {
+  if (CFGetTypeID(v) == AXUIElementGetTypeID()) {
+    AXUIElementSetMessagingTimeout(static_cast<AXUIElementRef>(const_cast<void*>(v)), kMessagingTimeoutSec);
+  }
+}
+
 Ref copyAttr(Ctx& ctx, AXUIElementRef el, CFStringRef name) {
+  if (expired(ctx)) return Ref();
   CFTypeRef v = nullptr;
   AXError e = AXUIElementCopyAttributeValue(el, name, &v);
   if (e == kAXErrorCannotComplete) ctx.timedOut = true;
   if (e == kAXErrorAPIDisabled) ctx.apiDisabled = true;
-  return e == kAXErrorSuccess ? Ref(v) : Ref();
+  if (e != kAXErrorSuccess || !v) return Ref();
+  Ref out(v);
+  if (CFGetTypeID(v) == CFArrayGetTypeID()) {
+    auto arr = static_cast<CFArrayRef>(v);
+    for (CFIndex i = 0, n = CFArrayGetCount(arr); i < n; i++) bound(CFArrayGetValueAtIndex(arr, i));
+  } else {
+    bound(v);
+  }
+  return out;
 }
 
 std::string utf8(CFStringRef s) {
@@ -155,8 +182,15 @@ using Visitor = std::function<Visit(AXUIElementRef el, const std::string& role, 
 
 // Returns false once the walk must stop everywhere (visitor stop, timeout, node budget)
 bool walkNode(Ctx& ctx, Budget& b, AXUIElementRef el, int depth, Path& path, const Visitor& visit) {
-  if (ctx.timedOut || b.nodes <= 0) return false;
-  if (depth > b.depth) return true;
+  if (expired(ctx)) return false;
+  if (b.nodes <= 0) {
+    b.truncated = true;
+    return false;
+  }
+  if (depth > b.depth) {
+    b.truncated = true;
+    return true;
+  }
   b.nodes--;
   std::string role = roleOf(ctx, el);
   Visit v = visit(el, role, depth, path);
@@ -176,9 +210,11 @@ bool walkNode(Ctx& ctx, Budget& b, AXUIElementRef el, int depth, Path& path, con
   return go;
 }
 
-void walk(Ctx& ctx, Budget b, AXUIElementRef root, const Visitor& visit) {
+// Returns true when the budget cut the walk short, so the result may be incomplete
+bool walk(Ctx& ctx, Budget b, AXUIElementRef root, const Visitor& visit) {
   Path path;
   walkNode(ctx, b, root, 0, path, visit);
+  return b.truncated;
 }
 
 Budget fullBudget() { return {kMaxNodes, kMaxDepth}; }
@@ -209,6 +245,25 @@ const std::set<std::string>& inventoryOnlyRoles() {
   return r;
 }
 
+bool isSecure(const std::string& role, const std::optional<std::string>& subrole) {
+  return role == "AXSecureTextField" || (subrole && *subrole == "AXSecureTextField");
+}
+
+// AXNumberOfCharacters avoids copying the whole value across processes; pop-up buttons lack it
+std::optional<int> valueLengthOf(Ctx& ctx, AXUIElementRef el) {
+  Ref n = copyAttr(ctx, el, kAXNumberOfCharactersAttribute);
+  int len = 0;
+  if (n && CFGetTypeID(n.get()) == CFNumberGetTypeID() &&
+      CFNumberGetValue(static_cast<CFNumberRef>(n.get()), kCFNumberIntType, &len)) {
+    return len;
+  }
+  Ref value = copyAttr(ctx, el, kAXValueAttribute);
+  if (value && CFGetTypeID(value.get()) == CFStringGetTypeID()) {
+    return static_cast<int>(CFStringGetLength(static_cast<CFStringRef>(value.get())));
+  }
+  return std::nullopt;
+}
+
 ElementInfo describe(Ctx& ctx, AXUIElementRef el, const std::string& role, size_t labelMax) {
   ElementInfo info;
   info.role = role;
@@ -221,10 +276,8 @@ ElementInfo describe(Ctx& ctx, AXUIElementRef el, const std::string& role, size_
   }
   info.enabled = boolAttr(ctx, el, kAXEnabledAttribute).value_or(true);
   info.focused = boolAttr(ctx, el, kAXFocusedAttribute).value_or(false);
-  Ref value = copyAttr(ctx, el, kAXValueAttribute);
-  if (value && CFGetTypeID(value.get()) == CFStringGetTypeID()) {
-    info.valueLength = static_cast<int>(CFStringGetLength(static_cast<CFStringRef>(value.get())));
-  }
+  // Even a password's length is withheld
+  if (!isSecure(role, info.subrole)) info.valueLength = valueLengthOf(ctx, el);
   return info;
 }
 
@@ -240,8 +293,7 @@ Err openApp(int pid, App& app) {
   if (kill(pid, 0) == -1 && errno == ESRCH) return Err::AppNotFound;
   AXUIElementRef el = AXUIElementCreateApplication(pid);
   if (!el) return Err::Failed;
-  // On the app element this bounds every call into that app, so a hung browser returns an error
-  AXUIElementSetMessagingTimeout(el, kMessagingTimeoutSec);
+  bound(el);
   app.el = Ref(el);
   return Err::None;
 }
@@ -353,13 +405,57 @@ struct Primary {
   Ref mainWeb;
   Ref addressEl;
   std::vector<DialogHit> dialogs;  // in-window dialogs and separate dialog windows
+  bool truncated = false;          // the window walk hit its budget
 };
 
 bool isPageUrl(const std::string& url) {
   return startsWith(url, "http://") || startsWith(url, "https://") || startsWith(url, "view-source:http");
 }
 
-// Finds the focused browser window and any dialogs. Page content is never entered.
+std::optional<CGRect> frameOf(Ctx& ctx, AXUIElementRef el) {
+  Ref pos = copyAttr(ctx, el, kAXPositionAttribute);
+  Ref size = copyAttr(ctx, el, kAXSizeAttribute);
+  if (!pos || !size || CFGetTypeID(pos.get()) != AXValueGetTypeID() || CFGetTypeID(size.get()) != AXValueGetTypeID()) {
+    return std::nullopt;
+  }
+  CGPoint p;
+  CGSize sz;
+  if (!AXValueGetValue(static_cast<AXValueRef>(pos.get()), kAXValueTypeCGPoint, &p) ||
+      !AXValueGetValue(static_cast<AXValueRef>(size.get()), kAXValueTypeCGSize, &sz)) {
+    return std::nullopt;
+  }
+  return CGRectMake(p.x, p.y, sz.width, sz.height);
+}
+
+// Chrome's tab-modal dialogs are child windows that AX lists as top-level windows with no
+// link back to their browser window, so position is the tie: a dialog belongs to the
+// primary window when its centre lies inside it. The centre tolerates a dialog that
+// overhangs a small window.
+bool liesWithin(Ctx& ctx, AXUIElementRef dialog, const CGRect& primary) {
+  auto f = frameOf(ctx, dialog);
+  return f && CGRectContainsPoint(primary, CGPointMake(CGRectGetMidX(*f), CGRectGetMidY(*f)));
+}
+
+struct DialogWindow {
+  Ref window;
+  DialogHit hit;
+};
+
+// Overlapping browser windows can both contain a dialog's centre; the app's focused window
+// is then the dialog that belongs to the window the user is on
+std::vector<DialogHit> tiedDialogs(std::vector<DialogWindow>& found, const Ref& focusedWindow) {
+  std::vector<DialogHit> out;
+  for (auto& d : found) {
+    if (equal(d.window, focusedWindow)) {
+      out.push_back(std::move(d.hit));
+      return out;
+    }
+  }
+  for (auto& d : found) out.push_back(std::move(d.hit));
+  return out;
+}
+
+// Finds the focused browser window and the dialogs tied to it. Page content is never entered.
 Err scanApp(App& app, Primary& out, bool needBrowserUi) {
   Ctx& ctx = app.ctx;
   Ref windows = copyAttr(ctx, app.el.el(), kAXWindowsAttribute);
@@ -367,30 +463,43 @@ Err scanApp(App& app, Primary& out, bool needBrowserUi) {
   CFArrayRef list = windows && CFGetTypeID(windows.get()) == CFArrayGetTypeID() ? static_cast<CFArrayRef>(windows.get())
                                                                                : nullptr;
 
-  Ref candidates[2] = {copyAttr(ctx, app.el.el(), kAXFocusedWindowAttribute),
-                       copyAttr(ctx, app.el.el(), kAXMainWindowAttribute)};
-  for (auto& c : candidates) {
-    if (!c || out.window) continue;
-    if (classifyWindow(ctx, c.el(), nullptr) == WinKind::Browser) out.window = Ref::retain(c.get());
+  Ref focusedWindow = copyAttr(ctx, app.el.el(), kAXFocusedWindowAttribute);
+  Ref mainWindow = copyAttr(ctx, app.el.el(), kAXMainWindowAttribute);
+  for (const Ref* c : {&focusedWindow, &mainWindow}) {
+    if (!*c || out.window) continue;
+    if (classifyWindow(ctx, c->el(), nullptr) == WinKind::Browser) out.window = Ref::retain(c->get());
   }
 
-  if (list) {
+  if (list && out.window) {
+    auto primaryFrame = frameOf(ctx, out.window.el());
+    std::vector<DialogWindow> found;
     for (CFIndex i = 0, n = CFArrayGetCount(list); i < n; i++) {
       Ref w = Ref::retain(CFArrayGetValueAtIndex(list, i));
-      if (out.window && CFEqual(w.get(), out.window.get())) {
+      if (CFEqual(w.get(), out.window.get())) {
         out.visible = !boolAttr(ctx, w.el(), kAXMinimizedAttribute).value_or(false);
         continue;
       }
-      DialogHit hit;
-      if (classifyWindow(ctx, w.el(), &hit) == WinKind::Dialog) out.dialogs.push_back(std::move(hit));
+      DialogWindow d;
+      if (classifyWindow(ctx, w.el(), &d.hit) != WinKind::Dialog) continue;
+      if (!primaryFrame || !liesWithin(ctx, w.el(), *primaryFrame)) continue;
+      d.window = std::move(w);
+      found.push_back(std::move(d));
     }
+    out.dialogs = tiedDialogs(found, focusedWindow);
   }
   if (Err e = ctxError(ctx); e != Err::None) return e;
   if (!out.window || !needBrowserUi) return Err::None;
 
   Ref toolbarField;
   Ref domIdField;
-  walk(ctx, fullBudget(), out.window.el(), [&](AXUIElementRef el, const std::string& role, int, const Path& path) {
+  std::vector<Ref> tabGroups;
+  Visitor visit = [&](AXUIElementRef el, const std::string& role, int, const Path& path) {
+    // The tab strip grows with every open tab and never holds the page; it is only
+    // searched when the page was not found elsewhere
+    if (role == "AXTabGroup") {
+      tabGroups.push_back(Ref::retain(el));
+      return Visit::Skip;
+    }
     if (role == "AXWebArea") {
       auto domId = textAttr(ctx, el, CFSTR("AXDOMIdentifier"));
       if (domId && *domId == "commonDialogWindow") {
@@ -417,7 +526,18 @@ Err scanApp(App& app, Primary& out, bool needBrowserUi) {
       }
     }
     return Visit::Descend;
-  });
+  };
+  out.truncated = walk(ctx, fullBudget(), out.window.el(), visit);
+  // Safari keeps its pages inside a tab group. Walking one may queue nested groups, so the
+  // vector can grow (and reallocate) while it is iterated.
+  for (size_t i = 0; i < tabGroups.size() && !out.mainWeb; i++) {
+    Ref group = Ref::retain(tabGroups[i].get());
+    Visitor inner = [&](AXUIElementRef el, const std::string& role, int depth, const Path& path) {
+      if (depth == 0) return Visit::Descend;
+      return visit(el, role, depth, path);
+    };
+    if (walk(ctx, fullBudget(), group.el(), inner)) out.truncated = true;
+  }
   out.addressEl = domIdField ? std::move(domIdField) : std::move(toolbarField);
   return ctxError(ctx);
 }
@@ -480,8 +600,9 @@ Err findAnchored(App& app, const Primary& p, const Query& q, std::vector<Match>&
   std::deque<Ref> recent;
   Ref picked;
   int anchors = 0;
+  bool truncated = p.truncated && !p.mainWeb;
   if (p.mainWeb) {
-    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
+    truncated = walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
       auto id = textAttr(app.ctx, el, CFSTR("AXDOMIdentifier"));
       if (id && *id == q.anchorId) {
         if (++anchors > 1) return Visit::Stop;
@@ -496,21 +617,24 @@ Err findAnchored(App& app, const Primary& p, const Query& q, std::vector<Match>&
     });
   }
   if (Err e = ctxError(app.ctx); e != Err::None) return e;
-  if (anchors == 0) return Err::NotFound;
   if (anchors > 1) return Err::Ambiguous;
-  if (!picked) return Err::NotFound;
+  // A second anchor could sit past the cut
+  if (truncated) return Err::Truncated;
+  if (anchors == 0 || !picked) return Err::NotFound;
   out.push_back({Ref::retain(picked.get()), describe(app.ctx, picked.el(), q.role, kLabelMax)});
   return ctxError(app.ctx);
 }
 
-// Searches only inside the main web area
+// Searches only inside the main web area. A walk cut short by the budget rejects
+// rather than passing off a partial list as complete.
 Err findIn(App& app, const Query& q, size_t limit, std::vector<Match>& out) {
   Primary p;
   if (Err e = scanApp(app, p, true); e != Err::None) return e;
   if (!p.window) return Err::NoWindow;
   if (q.kind == Query::Kind::Anchored) return findAnchored(app, p, q, out);
+  bool truncated = p.truncated && !p.mainWeb;
   if (p.mainWeb) {
-    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
+    truncated = walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
       if (matches(app.ctx, q, el, role)) {
         out.push_back({Ref::retain(el), describe(app.ctx, el, role, kLabelMax)});
         if (out.size() >= limit) return Visit::Stop;
@@ -518,7 +642,8 @@ Err findIn(App& app, const Query& q, size_t limit, std::vector<Match>& out) {
       return Visit::Descend;
     });
   }
-  return ctxError(app.ctx);
+  if (Err e = ctxError(app.ctx); e != Err::None) return e;
+  return truncated ? Err::Truncated : Err::None;
 }
 
 bool focusedIs(App& app, const Ref& el) {
@@ -547,6 +672,7 @@ Err observe(int pid, Observation& out) {
     Primary p;
     if (Err e = scanApp(app, p, true); e != Err::None) return e;
     out.windowVisible = p.window && p.visible;
+    out.truncated = p.truncated;
     if (const DialogHit* d = pickDialog(p.dialogs)) out.dialog = d->info;
 
     if (p.addressEl) {
@@ -589,6 +715,7 @@ Err focus(int pid, const Query& q, bool& focusedMatches) {
     if (Err e = findIn(app, q, 2, found); e != Err::None) return e;
     if (found.empty()) return Err::NotFound;
     if (found.size() > 1) return Err::Ambiguous;
+    if (expired(app.ctx)) return Err::Timeout;
     AXError r = AXUIElementSetAttributeValue(found[0].el.el(), kAXFocusedAttribute, kCFBooleanTrue);
     if (r == kAXErrorCannotComplete) return Err::Timeout;
     if (r != kAXErrorSuccess) return Err::Failed;
@@ -608,7 +735,8 @@ Err focusDocument(int pid, bool& focusedMatches) {
     Primary p;
     if (Err e = scanApp(app, p, true); e != Err::None) return e;
     if (!p.window) return Err::NoWindow;
-    if (!p.mainWeb) return Err::NotFound;
+    if (!p.mainWeb) return p.truncated ? Err::Truncated : Err::NotFound;
+    if (expired(app.ctx)) return Err::Timeout;
     AXError r = AXUIElementSetAttributeValue(p.mainWeb.el(), kAXFocusedAttribute, kCFBooleanTrue);
     if (r == kAXErrorCannotComplete) return Err::Timeout;
     if (r != kAXErrorSuccess) return Err::Failed;
@@ -633,7 +761,10 @@ Err readValue(int pid, const Query& q, std::optional<std::string>& value) {
     if (Err e = findIn(app, q, 2, found); e != Err::None) return e;
     if (found.empty()) return Err::NotFound;
     if (found.size() > 1) return Err::Ambiguous;
-    value = strAttr(app.ctx, found[0].el.el(), kAXValueAttribute);
+    // A password field never gives up its value
+    if (!isSecure(found[0].info.role, found[0].info.subrole)) {
+      value = strAttr(app.ctx, found[0].el.el(), kAXValueAttribute);
+    }
     return ctxError(app.ctx);
   });
 }
@@ -645,10 +776,11 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
     Primary p;
     if (Err e = scanApp(app, p, true); e != Err::None) return e;
     const DialogHit* d = pickDialog(p.dialogs);
-    // Only the browser's own leave dialog is ever pressed
+    // Only the browser's own leave dialog on the primary window is ever pressed
     if (!d || d->info.kind != DialogKind::Leave) return Err::NotFound;
     const Ref& button = which == DialogButton::Leave ? d->leave : d->stay;
     if (!button) return Err::NotFound;
+    if (expired(app.ctx)) return Err::Timeout;
     AXError r = AXUIElementPerformAction(button.el(), kAXPressAction);
     if (r == kAXErrorCannotComplete) return Err::Timeout;
     pressed = r == kAXErrorSuccess;

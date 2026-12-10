@@ -11,7 +11,23 @@ namespace ax {
 // Stable strings that reach JS as Error.code. Never carry element text.
 // Ambiguous: a focus or read query matched more than one element (HTML ids can repeat),
 // or an anchored query's anchor did.
-enum class Err { None, NotTrusted, AppNotFound, NoWindow, Timeout, NotFound, Ambiguous, Unsupported, Failed };
+// Truncated: a walk hit the node or depth budget, so "none" or "exactly one" can't be proven.
+// Busy: too many calls already waiting on the same pid.
+// InvalidArgument: a malformed pid, query or button name.
+enum class Err {
+  None,
+  NotTrusted,
+  AppNotFound,
+  NoWindow,
+  Timeout,
+  NotFound,
+  Ambiguous,
+  Truncated,
+  Busy,
+  InvalidArgument,
+  Unsupported,
+  Failed
+};
 
 inline const char* errCode(Err e) {
   switch (e) {
@@ -21,6 +37,9 @@ inline const char* errCode(Err e) {
     case Err::Timeout: return "timeout";
     case Err::NotFound: return "not_found";
     case Err::Ambiguous: return "ambiguous";
+    case Err::Truncated: return "truncated";
+    case Err::Busy: return "busy";
+    case Err::InvalidArgument: return "invalid_argument";
     case Err::Unsupported: return "unsupported";
     default: return "failed";
   }
@@ -76,6 +95,7 @@ struct Observation {
   std::optional<std::string> addressBarUrl;
   std::optional<Page> page;
   std::optional<ElementInfo> focused;
+  bool truncated = false;  // the browser-window scan hit its budget
 };
 
 enum class DialogButton { Leave, Stay };

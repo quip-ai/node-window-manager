@@ -1,4 +1,11 @@
-export declare type AxErrorCode = "not_trusted" | "app_not_found" | "no_window" | "timeout" | "not_found" | "ambiguous" | "failed" | "unsupported";
+/**
+ * - `timeout`: the browser stopped answering, or the call ran past its overall deadline.
+ * - `truncated`: a tree walk hit its node or depth budget before it could prove a
+ *   find/focus/read result complete or unique.
+ * - `busy`: too many calls already waiting on the same pid.
+ * - `invalid_argument`: malformed pid (must be an integer from 1 to 2^31-1), query or button name.
+ */
+export declare type AxErrorCode = "not_trusted" | "app_not_found" | "no_window" | "timeout" | "not_found" | "ambiguous" | "truncated" | "busy" | "invalid_argument" | "failed" | "unsupported";
 export interface IAxElementInfo {
     /** macOS AX role name; on Windows the UIA control type mapped to the nearest AX name */
     role: string;
@@ -9,11 +16,11 @@ export interface IAxElementInfo {
     label?: string;
     enabled: boolean;
     focused: boolean;
-    /** Length of the value, never the value */
+    /** Length of the value, never the value; absent for password fields */
     valueLength?: number;
 }
 export interface IAxInventoryEntry extends IAxElementInfo {
-    /** Nesting depth below the page's web area */
+    /** Nesting depth below the page's web area. Inventory stops at the walk budget without rejecting. */
     depth: number;
 }
 export declare type AxDialogState = {
@@ -40,13 +47,15 @@ export interface IAxObservation {
     addressBarUrl: string | null;
     page: IAxPage | null;
     focused: IAxElementInfo | null;
+    /** The browser-window scan hit its budget, so the page or dialog may have been missed */
+    truncated?: boolean;
 }
 /**
  * - `{ id }` / `{ idPrefix }`: HTML id (prefix) match.
  * - `{ role, label }`: role plus control label (title, then description, then placeholder),
  *   compared trimmed and whole. `{ role, labelPrefix }`: the trimmed label starts with the
  *   trimmed prefix, for labels with trailing state (an open dropdown's options, a weekday).
- *   Blank prefixes reject `failed`; `label` and `labelPrefix` can't be combined.
+ *   Blank labels and prefixes reject `invalid_argument`; `label` and `labelPrefix` can't be combined.
  * - Anchored `{ role, label? | labelPrefix?, before: { id }, nth }`: walking the main web area in
  *   document (pre-order) order, the nth element (1 = nearest) matching role (and label, if given) that
  *   precedes the one element whose id is `before.id`. Picks one of several identical elements
@@ -54,9 +63,12 @@ export interface IAxObservation {
  *   row's remove button.
  *   The anchor must match exactly one element: none rejects `not_found`, several reject
  *   `ambiguous`. Fewer than `nth` matches before the anchor rejects `not_found` (axFind
- *   included, so it never resolves []). A malformed query (nth not an integer >= 1, empty
- *   role or id, extra id/idPrefix keys) rejects `failed`. Windows: UIA control-view order,
+ *   included, so it never resolves []). Windows: UIA control-view order,
  *   label matches the UIA Name only.
+ * - Keys from different shapes never combine (e.g. `id` with `role`, or `nth` without `before`):
+ *   such a query, like any malformed one (nth not an integer >= 1, empty role or id), rejects
+ *   `invalid_argument`.
+ * - Windows reports a multi-line text field as `AXTextArea`, as macOS does.
  */
 export declare type AxQuery = AxIdQuery | AxIdPrefixQuery | AxRoleLabelQuery | AxRoleLabelPrefixQuery | AxAnchoredQuery | AxAnchoredPrefixQuery;
 export interface AxIdQuery {
@@ -131,9 +143,9 @@ export interface IAx {
     /** Resolves true when the focused element is then the queried one. Rejects `ambiguous` if the query matches several elements. */
     axFocus(pid: number, query: AxQuery): Promise<boolean>;
     axFocusDocument(pid: number): Promise<boolean>;
-    /** The only call that returns a field value; null when the element has none. Rejects `ambiguous` like axFocus. */
+    /** The only call that returns a field value; null when the element has none or is a password field. Rejects `ambiguous` like axFocus. */
     axReadValue(pid: number, query: AxQuery): Promise<string | null>;
-    /** Presses the browser's own leave dialog; never a page-modal alert or confirm */
+    /** Presses the browser's own leave dialog on the observed window; never a page-modal alert or confirm */
     axPressDialogButton(pid: number, which: "leave" | "stay"): Promise<boolean>;
     axInventory(pid: number): Promise<IAxInventoryEntry[]>;
     axSetManualAccessibility(pid: number): Promise<IAxManualAccessibilityResult>;

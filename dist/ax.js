@@ -1,6 +1,7 @@
 "use strict";
 // Browser accessibility sensor. Every call runs on a native worker thread and
 // returns a promise. Rejections are Errors whose `code` is an AxErrorCode.
+// Calls for one pid run one at a time in call order; a few may wait, more reject `busy`.
 Object.defineProperty(exports, "__esModule", { value: true });
 const AX_METHODS = [
     "axIsTrusted",

@@ -1,7 +1,7 @@
 // Accessibility sensor for browsers on Windows, over the COM UI Automation
 // client. Mirrors ax_macos.mm: reads only the browser's foreground window and any
 // dialog windows, enters page content only for find/inventory, reports controls only.
-// Not compiled or run in development; see the assumptions listed with the piece.
+// Not compiled or run in development: the code paths are unverified on Windows.
 #include <windows.h>
 
 #include <UIAutomation.h>
@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -96,17 +97,21 @@ struct Session {
 };
 
 Err openSession(Session& s) {
-  HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+  // Only CUIAutomation8 implements IUIAutomation2, which carries the provider timeouts that
+  // bound calls into a hung browser. Windows 7 has only CUIAutomation and keeps UIA's defaults.
+  HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
                                 reinterpret_cast<void**>(s.uia.GetAddressOf()));
-  if (FAILED(hr) || !s.uia) return Err::Failed;
-#ifdef __IUIAutomation6_INTERFACE_DEFINED__
-  // Bounds calls into a hung browser; older systems keep UIA's defaults
-  ComPtr<IUIAutomation6> uia6;
-  if (SUCCEEDED(s.uia.As(&uia6))) {
-    uia6->put_ConnectionTimeout(kProviderTimeoutMs);
-    uia6->put_TransactionTimeout(kProviderTimeoutMs);
+  if (FAILED(hr) || !s.uia) {
+    s.uia.Reset();
+    hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                          reinterpret_cast<void**>(s.uia.GetAddressOf()));
   }
-#endif
+  if (FAILED(hr) || !s.uia) return Err::Failed;
+  ComPtr<IUIAutomation2> uia2;
+  if (SUCCEEDED(s.uia.As(&uia2)) && uia2) {
+    uia2->put_ConnectionTimeout(kProviderTimeoutMs);
+    uia2->put_TransactionTimeout(kProviderTimeoutMs);
+  }
   if (FAILED(s.uia->get_ControlViewWalker(s.walker.GetAddressOf())) || !s.walker) return Err::Failed;
   s.deadline = GetTickCount64() + kCallDeadlineMs;
   return Err::None;
@@ -170,9 +175,12 @@ std::string roleName(CONTROLTYPEID t) {
   }
 }
 
+// AXSearchField and AXDateField stay out: Chromium gives search and date inputs no UIA
+// trait that is known to tell them apart from a plain Edit or Group
 const std::set<std::string>& controlRoles() {
-  static const std::set<std::string> r = {"AXTextField", "AXPopUpButton", "AXComboBox", "AXButton", "AXCheckBox",
-                                          "AXRadioButton", "AXMenuButton", "AXIncrementor", "AXSlider"};
+  static const std::set<std::string> r = {"AXTextField", "AXTextArea",    "AXPopUpButton", "AXComboBox", "AXButton",
+                                          "AXCheckBox",  "AXRadioButton", "AXMenuButton",  "AXIncrementor",
+                                          "AXSlider"};
   return r;
 }
 
@@ -193,7 +201,19 @@ CONTROLTYPEID controlType(Session& s, IUIAutomationElement* el) {
   return t;
 }
 
-std::string roleOf(Session& s, IUIAutomationElement* el) { return roleName(controlType(s, el)); }
+// UIA has no multi-line property; Chromium flags a textarea only in its ARIA properties
+bool isMultiline(Session& s, IUIAutomationElement* el) {
+  Bstr b;
+  if (FAILED(s.note(el->get_CurrentAriaProperties(b.put())))) return false;
+  return b.utf8().find("multiline=true") != std::string::npos;
+}
+
+// Document is checked too so a textarea reported that way can't pass for a nested page
+std::string roleOf(Session& s, IUIAutomationElement* el) {
+  CONTROLTYPEID t = controlType(s, el);
+  if ((t == UIA_EditControlTypeId || t == UIA_DocumentControlTypeId) && isMultiline(s, el)) return "AXTextArea";
+  return roleName(t);
+}
 
 std::optional<std::string> nameOf(Session& s, IUIAutomationElement* el) {
   Bstr b;
@@ -268,11 +288,19 @@ using Visitor = std::function<Visit(const Elem& el, const std::string& role, int
 struct Budget {
   int nodes;
   int depth;
+  bool truncated = false;
 };
 
 bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, const Visitor& visit) {
-  if (s.expired() || b.nodes <= 0) return false;
-  if (depth > b.depth) return true;
+  if (s.expired()) return false;
+  if (b.nodes <= 0) {
+    b.truncated = true;
+    return false;
+  }
+  if (depth > b.depth) {
+    b.truncated = true;
+    return true;
+  }
   b.nodes--;
   std::string role = roleOf(s, el.Get());
   Visit v = visit(el, role, depth, path);
@@ -294,9 +322,11 @@ bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, cons
   return go;
 }
 
-void walk(Session& s, Budget b, const Elem& root, const Visitor& visit) {
+// Returns true when the budget cut the walk short, so the result may be incomplete
+bool walk(Session& s, Budget b, const Elem& root, const Visitor& visit) {
   Path path;
   walkNode(s, b, root, 0, path, visit);
+  return b.truncated;
 }
 
 Budget fullBudget() { return {kMaxNodes, kMaxDepth}; }
@@ -356,6 +386,7 @@ DialogHit evaluateDialog(std::vector<ButtonRec>& buttons) {
 struct TopWindow {
   HWND hwnd;
   bool owned;
+  HWND rootOwner;  // end of the owner chain; nullptr when unowned
 };
 
 struct EnumState {
@@ -379,7 +410,10 @@ std::vector<TopWindow> topWindows(DWORD pid) {
         auto* st = reinterpret_cast<EnumState*>(lp);
         DWORD wpid = 0;
         GetWindowThreadProcessId(h, &wpid);
-        if (wpid == st->pid && windowShown(h)) st->windows.push_back({h, GetWindow(h, GW_OWNER) != nullptr});
+        if (wpid == st->pid && windowShown(h)) {
+          bool owned = GetWindow(h, GW_OWNER) != nullptr;
+          st->windows.push_back({h, owned, owned ? GetAncestor(h, GA_ROOTOWNER) : nullptr});
+        }
         return TRUE;
       },
       reinterpret_cast<LPARAM>(&st));
@@ -393,6 +427,7 @@ struct Primary {
   Elem mainDoc;
   Elem addressEl;
   std::vector<DialogHit> dialogs;
+  bool truncated = false;  // the window walk hit its budget
 };
 
 bool isPageUrl(const std::string& url) {
@@ -408,9 +443,15 @@ bool sameElement(Session& s, IUIAutomationElement* a, IUIAutomationElement* b) {
 Err scanApp(Session& s, int pid, Primary& out, bool needBrowserUi) {
   auto wins = topWindows(static_cast<DWORD>(pid));
 
+  auto isBrowserWindow = [&](HWND h) {
+    return std::any_of(wins.begin(), wins.end(), [h](const TopWindow& w) { return !w.owned && w.hwnd == h; });
+  };
+  // A foreground dialog stands for the browser window that owns it
   HWND fg = GetForegroundWindow();
   for (auto& w : wins) {
-    if (!w.owned && w.hwnd == fg) out.hwnd = w.hwnd;
+    if (w.hwnd != fg) continue;
+    HWND candidate = w.owned ? w.rootOwner : w.hwnd;
+    if (isBrowserWindow(candidate)) out.hwnd = candidate;
   }
   if (!out.hwnd) {
     for (auto& w : wins) {
@@ -422,9 +463,10 @@ Err scanApp(Session& s, int pid, Primary& out, bool needBrowserUi) {
   }
   out.visible = out.hwnd != nullptr;
 
-  // Owned windows are where the browser puts its own dialogs
+  // Owned windows are where the browser puts its own dialogs. The owner chain ties each to
+  // its browser window, so another window's dialog is never reported or pressed.
   for (auto& w : wins) {
-    if (!w.owned) continue;
+    if (!w.owned || !out.hwnd || w.rootOwner != out.hwnd) continue;
     Elem el;
     if (FAILED(s.note(s.uia->ElementFromHandle(w.hwnd, el.GetAddressOf()))) || !el) continue;
     std::vector<ButtonRec> buttons;
@@ -442,7 +484,14 @@ Err scanApp(Session& s, int pid, Primary& out, bool needBrowserUi) {
 
   Elem toolbarField;
   Elem idField;
-  walk(s, fullBudget(), out.window, [&](const Elem& el, const std::string& role, int depth, const Path& path) {
+  std::vector<Elem> tabGroups;
+  Visitor visit = [&](const Elem& el, const std::string& role, int depth, const Path& path) {
+    // The tab strip grows with every open tab and never holds the page; it is only
+    // searched when the page was not found elsewhere
+    if (role == "AXTabGroup") {
+      tabGroups.push_back(el);
+      return Visit::Skip;
+    }
     if (role == "AXWebArea") {
       auto id = autoIdOf(s, el.Get());
       if (id && *id == "commonDialogWindow") {
@@ -474,7 +523,17 @@ Err scanApp(Session& s, int pid, Primary& out, bool needBrowserUi) {
       }
     }
     return Visit::Descend;
-  });
+  };
+  out.truncated = walk(s, fullBudget(), out.window, visit);
+  // Walking one group may queue nested groups, so the vector can grow while it is iterated
+  for (size_t i = 0; i < tabGroups.size() && !out.mainDoc; i++) {
+    Elem group = tabGroups[i];
+    Visitor inner = [&](const Elem& el, const std::string& role, int depth, const Path& path) {
+      if (depth == 0) return Visit::Descend;
+      return visit(el, role, depth, path);
+    };
+    if (walk(s, fullBudget(), group, inner)) out.truncated = true;
+  }
   out.addressEl = idField ? idField : toolbarField;
   return sessionError(s);
 }
@@ -553,8 +612,9 @@ Err findAnchored(Session& s, const Primary& p, const Query& q, std::vector<Match
   std::deque<Elem> recent;
   Elem picked;
   int anchors = 0;
+  bool truncated = p.truncated && !p.mainDoc;
   if (p.mainDoc) {
-    walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
+    truncated = walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
       auto id = autoIdOf(s, el.Get());
       if (id && *id == q.anchorId) {
         if (++anchors > 1) return Visit::Stop;
@@ -570,20 +630,23 @@ Err findAnchored(Session& s, const Primary& p, const Query& q, std::vector<Match
     });
   }
   if (Err e = sessionError(s); e != Err::None) return e;
-  if (anchors == 0) return Err::NotFound;
   if (anchors > 1) return Err::Ambiguous;
-  if (!picked) return Err::NotFound;
+  // A second anchor could sit past the cut
+  if (truncated) return Err::Truncated;
+  if (anchors == 0 || !picked) return Err::NotFound;
   out.push_back({picked, describe(s, picked.Get(), roleOf(s, picked.Get()), kLabelMax)});
   return sessionError(s);
 }
 
+// A walk cut short by the budget rejects rather than passing off a partial list as complete
 Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>& out) {
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   if (!p.hwnd) return Err::NoWindow;
   if (q.kind == Query::Kind::Anchored) return findAnchored(s, p, q, out);
+  bool truncated = p.truncated && !p.mainDoc;
   if (p.mainDoc) {
-    walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
+    truncated = walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
       if (matches(s, q, el.Get(), role)) {
         out.push_back({el, describe(s, el.Get(), role, kLabelMax)});
         if (out.size() >= limit) return Visit::Stop;
@@ -591,7 +654,8 @@ Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>
       return Visit::Descend;
     });
   }
-  return sessionError(s);
+  if (Err e = sessionError(s); e != Err::None) return e;
+  return truncated ? Err::Truncated : Err::None;
 }
 
 bool focusedIs(Session& s, const Elem& el) {
@@ -623,6 +687,7 @@ Err observe(int pid, Observation& out) {
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   out.windowVisible = p.visible;
+  out.truncated = p.truncated;
   if (const DialogHit* d = pickDialog(p.dialogs)) out.dialog = d->info;
 
   if (p.addressEl) {
@@ -692,7 +757,7 @@ Err focusDocument(int pid, bool& focusedMatches) {
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   if (!p.hwnd) return Err::NoWindow;
-  if (!p.mainDoc) return Err::NotFound;
+  if (!p.mainDoc) return p.truncated ? Err::Truncated : Err::NotFound;
   HRESULT hr = s.note(p.mainDoc->SetFocus());
   if (hr == kUiaTimeout) return Err::Timeout;
   if (FAILED(hr)) return Err::Failed;
@@ -732,7 +797,7 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   const DialogHit* d = pickDialog(p.dialogs);
-  // Only the browser's own leave dialog is ever pressed
+  // Only the browser's own leave dialog on the primary window is ever pressed
   if (!d || d->info.kind != DialogKind::Leave) return Err::NotFound;
   const Elem& button = which == DialogButton::Leave ? d->leave : d->stay;
   if (!button) return Err::NotFound;
