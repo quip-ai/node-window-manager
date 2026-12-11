@@ -8,6 +8,9 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+function __export(m) {
+    for (var p in m) if (!exports.hasOwnProperty(p)) exports[p] = m[p];
+}
 Object.defineProperty(exports, "__esModule", { value: true });
 const window_1 = require("./classes/window");
 exports.Window = window_1.Window;
@@ -16,6 +19,7 @@ const os_1 = require("os");
 const monitor_1 = require("./classes/monitor");
 const empty_monitor_1 = require("./classes/empty-monitor");
 const path_1 = require("path");
+const ax_1 = require("./ax");
 let addon;
 exports.addon = addon;
 if (os_1.platform() === "win32" || os_1.platform() === "darwin") {
@@ -95,4 +99,7 @@ class WindowManager extends events_1.EventEmitter {
 }
 const windowManager = new WindowManager();
 exports.windowManager = windowManager;
+const ax = ax_1.createAx(addon);
+exports.ax = ax;
+__export(require("./ax"));
 //# sourceMappingURL=index.js.map

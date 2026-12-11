@@ -7,6 +7,10 @@
 #include <thread>
 #include <fstream>
 
+namespace ax {
+void Register(Napi::Env env, Napi::Object exports);
+}
+
 extern "C" AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID* out);
 
 // CGWindowID to AXUIElementRef windows map
@@ -326,6 +330,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
                 Napi::Function::New(env, setWindowMaximized));
     exports.Set(Napi::String::New(env, "requestAccessibility"),
                 Napi::Function::New(env, requestAccessibility));
+    ax::Register(env, exports);
 
     return exports;
 }

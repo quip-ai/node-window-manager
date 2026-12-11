@@ -14,4 +14,6 @@ declare class WindowManager extends EventEmitter {
     createProcess: (path: string, cmd?: string) => number;
 }
 declare const windowManager: WindowManager;
-export { windowManager, Window, addon };
+declare const ax: import("./ax").IAx;
+export { windowManager, Window, addon, ax };
+export * from "./ax";
