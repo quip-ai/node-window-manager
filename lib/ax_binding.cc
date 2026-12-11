@@ -88,20 +88,6 @@ std::map<LaneKey, Lane>& lanes() {
   return *m;
 }
 
-// Runs the job now, parks it, or returns false when the lane is full
-bool admit(const LaneKey& key, Napi::AsyncWorker* job) {
-  std::lock_guard<std::mutex> lock(lanesMu);
-  Lane& lane = lanes()[key];
-  if (!lane.running) {
-    lane.running = true;
-    job->Queue();
-    return true;
-  }
-  if (lane.waiting.size() >= kMaxWaitingPerPid) return false;
-  lane.waiting.push_back(job);
-  return true;
-}
-
 void release(const LaneKey& key) {
   std::lock_guard<std::mutex> lock(lanesMu);
   auto it = lanes().find(key);
@@ -113,6 +99,13 @@ void release(const LaneKey& key) {
   Napi::AsyncWorker* next = it->second.waiting.front();
   it->second.waiting.pop_front();
   next->Queue();
+}
+
+// A worker destroyed without completing (cancelled at env teardown) must not leave its lane
+// marked running forever. Its waiting jobs are dropped rather than queued into a dying env.
+void abandon(const LaneKey& key) {
+  std::lock_guard<std::mutex> lock(lanesMu);
+  lanes().erase(key);
 }
 
 // Runs a native job off the JS thread and settles a promise. Rejections carry
@@ -131,6 +124,10 @@ class Job : public Napi::AsyncWorker {
         run_(std::move(run)),
         convert_(std::move(convert)) {}
 
+  ~Job() override {
+    if (holdsLane()) abandon(lane_);
+  }
+
   Napi::Promise Promise() { return deferred_.Promise(); }
 
  protected:
@@ -141,19 +138,27 @@ class Job : public Napi::AsyncWorker {
 
   void OnOK() override {
     deferred_.Resolve(convert_(Env(), result_));
-    if (lane_.second > 0) release(lane_);
+    finish();
   }
 
   void OnError(const Napi::Error& error) override {
     auto err = Napi::Error::New(Env(), error.Message());
     err.Value().Set("code", error.Message());
     deferred_.Reject(err.Value());
-    if (lane_.second > 0) release(lane_);
+    finish();
   }
 
  private:
+  bool holdsLane() const { return lane_.second > 0 && !released_; }
+  void finish() {
+    if (!holdsLane()) return;
+    released_ = true;
+    release(lane_);
+  }
+
   Napi::Promise::Deferred deferred_;
   LaneKey lane_;
+  bool released_ = false;
   Run run_;
   Convert convert_;
   R result_{};
@@ -167,18 +172,25 @@ Napi::Value reject(Napi::Env env, Err e) {
   return d.Promise();
 }
 
+// Lane capacity is checked before the job exists, so a busy rejection leaves no unsettled promise
 template <typename R>
 Napi::Value start(Napi::Env env, int pid, typename Job<R>::Run run, typename Job<R>::Convert convert) {
-  auto* job = new Job<R>(env, pid, std::move(run), std::move(convert));
-  auto promise = job->Promise();
   if (pid <= 0) {
+    auto* job = new Job<R>(env, pid, std::move(run), std::move(convert));
+    auto promise = job->Promise();
     job->Queue();
     return promise;
   }
-  if (!admit(LaneKey(static_cast<napi_env>(env), pid), job)) {
-    // Never queued, so the worker is not self-deleting yet
-    delete job;
-    return reject(env, Err::Busy);
+  std::lock_guard<std::mutex> lock(lanesMu);
+  Lane& lane = lanes()[LaneKey(static_cast<napi_env>(env), pid)];
+  if (lane.running && lane.waiting.size() >= kMaxWaitingPerPid) return reject(env, Err::Busy);
+  auto* job = new Job<R>(env, pid, std::move(run), std::move(convert));
+  auto promise = job->Promise();
+  if (lane.running) {
+    lane.waiting.push_back(job);
+  } else {
+    lane.running = true;
+    job->Queue();
   }
   return promise;
 }
@@ -342,11 +354,13 @@ Napi::Value axInventory(const Napi::CallbackInfo& info) {
   auto env = info.Env();
   int pid;
   if (!readPid(info, pid)) return reject(env, Err::InvalidArgument);
-  return start<std::vector<ElementInfo>>(
-      env, pid, [pid](std::vector<ElementInfo>& r) { return native::inventory(pid, r); },
-      [](Napi::Env e, const std::vector<ElementInfo>& r) -> Napi::Value {
-        auto arr = Napi::Array::New(e, r.size());
-        for (size_t i = 0; i < r.size(); i++) arr.Set(static_cast<uint32_t>(i), toJs(e, r[i], true));
+  return start<Inventory>(
+      env, pid, [pid](Inventory& r) { return native::inventory(pid, r); },
+      [](Napi::Env e, const Inventory& r) -> Napi::Value {
+        auto arr = Napi::Array::New(e, r.items.size());
+        for (size_t i = 0; i < r.items.size(); i++) arr.Set(static_cast<uint32_t>(i), toJs(e, r.items[i], true));
+        // On the array itself, so callers that treat the result as a plain list keep working
+        arr.Set("truncated", r.truncated);
         return arr;
       });
 }

@@ -7,6 +7,7 @@
 
 #include <signal.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <deque>
@@ -24,7 +25,7 @@ namespace ax {
 namespace native {
 namespace {
 
-constexpr int kMaxDepth = 40;
+constexpr int kMaxDepth = 64;
 constexpr int kMaxNodes = 20000;
 // A dialog window is tiny; a bigger tree means it is really a browser window
 constexpr int kDialogDepth = 8;
@@ -34,6 +35,8 @@ constexpr int kDialogNodes = 120;
 constexpr float kMessagingTimeoutSec = 1.0f;
 // Whole call, so a slow-but-answering browser can't stretch a walk out over minutes
 constexpr auto kCallDeadline = std::chrono::milliseconds(5000);
+// Inventory is a diagnostic over the whole page and returns what it has when time runs out
+constexpr auto kInventoryDeadline = std::chrono::milliseconds(15000);
 constexpr size_t kLabelMax = 80;
 constexpr size_t kInventoryLabelMax = 40;
 
@@ -183,19 +186,25 @@ using Visitor = std::function<Visit(AXUIElementRef el, const std::string& role, 
 // Returns false once the walk must stop everywhere (visitor stop, timeout, node budget)
 bool walkNode(Ctx& ctx, Budget& b, AXUIElementRef el, int depth, Path& path, const Visitor& visit) {
   if (expired(ctx)) return false;
+  // Reached only when the walk still has this node to visit
   if (b.nodes <= 0) {
     b.truncated = true;
     return false;
-  }
-  if (depth > b.depth) {
-    b.truncated = true;
-    return true;
   }
   b.nodes--;
   std::string role = roleOf(ctx, el);
   Visit v = visit(el, role, depth, path);
   if (v == Visit::Stop) return false;
   if (v == Visit::Skip) return true;
+  if (depth >= b.depth) {
+    // A leaf at the limit loses nothing; only children left unvisited make the walk partial
+    CFIndex count = 0;
+    if (!expired(ctx) && AXUIElementGetAttributeValueCount(el, kAXChildrenAttribute, &count) == kAXErrorSuccess &&
+        count > 0) {
+      b.truncated = true;
+    }
+    return true;
+  }
 
   Ref kids = copyAttr(ctx, el, kAXChildrenAttribute);
   if (!kids || CFGetTypeID(kids.get()) != CFArrayGetTypeID()) return !ctx.timedOut;
@@ -405,6 +414,7 @@ struct Primary {
   Ref mainWeb;
   Ref addressEl;
   std::vector<DialogHit> dialogs;  // in-window dialogs and separate dialog windows
+  bool dialogAmbiguous = false;    // a dialog window sat over the primary and another browser window
   bool truncated = false;          // the window walk hit its budget
 };
 
@@ -427,13 +437,19 @@ std::optional<CGRect> frameOf(Ctx& ctx, AXUIElementRef el) {
   return CGRectMake(p.x, p.y, sz.width, sz.height);
 }
 
-// Chrome's tab-modal dialogs are child windows that AX lists as top-level windows with no
-// link back to their browser window, so position is the tie: a dialog belongs to the
-// primary window when its centre lies inside it. The centre tolerates a dialog that
-// overhangs a small window.
-bool liesWithin(Ctx& ctx, AXUIElementRef dialog, const CGRect& primary) {
-  auto f = frameOf(ctx, dialog);
-  return f && CGRectContainsPoint(primary, CGPointMake(CGRectGetMidX(*f), CGRectGetMidY(*f)));
+std::optional<CGPoint> centreOf(Ctx& ctx, AXUIElementRef el) {
+  auto f = frameOf(ctx, el);
+  if (!f) return std::nullopt;
+  return CGPointMake(CGRectGetMidX(*f), CGRectGetMidY(*f));
+}
+
+std::vector<CGRect> shownFrames(Ctx& ctx, const std::vector<Ref>& windows) {
+  std::vector<CGRect> out;
+  for (auto& w : windows) {
+    if (boolAttr(ctx, w.el(), kAXMinimizedAttribute).value_or(false)) continue;
+    if (auto f = frameOf(ctx, w.el())) out.push_back(*f);
+  }
+  return out;
 }
 
 struct DialogWindow {
@@ -441,18 +457,32 @@ struct DialogWindow {
   DialogHit hit;
 };
 
-// Overlapping browser windows can both contain a dialog's centre; the app's focused window
-// is then the dialog that belongs to the window the user is on
-std::vector<DialogHit> tiedDialogs(std::vector<DialogWindow>& found, const Ref& focusedWindow) {
-  std::vector<DialogHit> out;
+// Chrome's tab-modal dialogs are child windows that AX lists as top-level windows with no
+// link back to their browser window, so position is the tie: the dialog's centre must lie
+// inside the primary window (the centre tolerates a dialog that overhangs a small window).
+// A dialog that is the app's focused window belongs to the window the user is on and wins
+// outright. Any other dialog counts only when no other browser window contains its centre
+// as well, so overlapping windows never lend the primary another window's dialog.
+void tieDialogs(Ctx& ctx, Primary& out, const CGRect& primary, std::vector<DialogWindow>& found,
+                const std::vector<Ref>& otherBrowsers, const Ref& focusedWindow) {
+  std::optional<std::vector<CGRect>> others;
   for (auto& d : found) {
+    auto c = centreOf(ctx, d.window.el());
+    if (!c || !CGRectContainsPoint(primary, *c)) continue;
     if (equal(d.window, focusedWindow)) {
-      out.push_back(std::move(d.hit));
-      return out;
+      out.dialogs.clear();
+      out.dialogAmbiguous = false;
+      out.dialogs.push_back(std::move(d.hit));
+      return;
+    }
+    if (!others) others = shownFrames(ctx, otherBrowsers);
+    bool shared = std::any_of(others->begin(), others->end(), [&](const CGRect& r) { return CGRectContainsPoint(r, *c); });
+    if (shared) {
+      out.dialogAmbiguous = true;
+    } else {
+      out.dialogs.push_back(std::move(d.hit));
     }
   }
-  for (auto& d : found) out.push_back(std::move(d.hit));
-  return out;
 }
 
 // Finds the focused browser window and the dialogs tied to it. Page content is never entered.
@@ -471,8 +501,8 @@ Err scanApp(App& app, Primary& out, bool needBrowserUi) {
   }
 
   if (list && out.window) {
-    auto primaryFrame = frameOf(ctx, out.window.el());
     std::vector<DialogWindow> found;
+    std::vector<Ref> otherBrowsers;
     for (CFIndex i = 0, n = CFArrayGetCount(list); i < n; i++) {
       Ref w = Ref::retain(CFArrayGetValueAtIndex(list, i));
       if (CFEqual(w.get(), out.window.get())) {
@@ -480,12 +510,19 @@ Err scanApp(App& app, Primary& out, bool needBrowserUi) {
         continue;
       }
       DialogWindow d;
-      if (classifyWindow(ctx, w.el(), &d.hit) != WinKind::Dialog) continue;
-      if (!primaryFrame || !liesWithin(ctx, w.el(), *primaryFrame)) continue;
-      d.window = std::move(w);
-      found.push_back(std::move(d));
+      WinKind kind = classifyWindow(ctx, w.el(), &d.hit);
+      if (kind == WinKind::Browser) {
+        otherBrowsers.push_back(std::move(w));
+      } else if (kind == WinKind::Dialog) {
+        d.window = std::move(w);
+        found.push_back(std::move(d));
+      }
     }
-    out.dialogs = tiedDialogs(found, focusedWindow);
+    if (!found.empty()) {
+      if (auto primaryFrame = frameOf(ctx, out.window.el())) {
+        tieDialogs(ctx, out, *primaryFrame, found, otherBrowsers, focusedWindow);
+      }
+    }
   }
   if (Err e = ctxError(ctx); e != Err::None) return e;
   if (!out.window || !needBrowserUi) return Err::None;
@@ -777,7 +814,7 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
     if (Err e = scanApp(app, p, true); e != Err::None) return e;
     const DialogHit* d = pickDialog(p.dialogs);
     // Only the browser's own leave dialog on the primary window is ever pressed
-    if (!d || d->info.kind != DialogKind::Leave) return Err::NotFound;
+    if (!d || d->info.kind != DialogKind::Leave) return p.dialogAmbiguous ? Err::Ambiguous : Err::NotFound;
     const Ref& button = which == DialogButton::Leave ? d->leave : d->stay;
     if (!button) return Err::NotFound;
     if (expired(app.ctx)) return Err::Timeout;
@@ -788,23 +825,26 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
   });
 }
 
-Err inventory(int pid, std::vector<ElementInfo>& out) {
+Err inventory(int pid, Inventory& out) {
   return guarded([&]() -> Err {
     App app;
     if (Err e = openApp(pid, app); e != Err::None) return e;
+    app.ctx.deadline = std::chrono::steady_clock::now() + kInventoryDeadline;
     Primary p;
     if (Err e = scanApp(app, p, true); e != Err::None) return e;
     if (!p.window) return Err::NoWindow;
-    if (!p.mainWeb) return Err::NotFound;
-    walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int depth, const Path&) {
+    if (!p.mainWeb) return p.truncated ? Err::Truncated : Err::NotFound;
+    bool cut = walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int depth, const Path&) {
       bool control = controlRoles().count(role) > 0;
       if (!control && !inventoryOnlyRoles().count(role)) return Visit::Descend;
       ElementInfo info = describe(app.ctx, el, role, kInventoryLabelMax);
       info.depth = depth;
-      out.push_back(std::move(info));
+      out.items.push_back(std::move(info));
       return Visit::Descend;
     });
-    return ctxError(app.ctx);
+    if (app.ctx.apiDisabled) return Err::NotTrusted;
+    out.truncated = cut || app.ctx.timedOut;
+    return Err::None;
   });
 }
 

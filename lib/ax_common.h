@@ -88,6 +88,12 @@ struct Page {
   int generation = 0;
 };
 
+// Partial when truncated: the walk hit its budget or the call ran out of time
+struct Inventory {
+  std::vector<ElementInfo> items;
+  bool truncated = false;
+};
+
 struct Observation {
   bool frontmost = false;
   bool windowVisible = false;
@@ -110,7 +116,7 @@ Err focusDocument(int pid, bool& focusedMatches);
 // Resolves to nullopt when the element exists but has no string value.
 Err readValue(int pid, const Query& q, std::optional<std::string>& value);
 Err pressDialogButton(int pid, DialogButton which, bool& pressed);
-Err inventory(int pid, std::vector<ElementInfo>& out);
+Err inventory(int pid, Inventory& out);
 Err setManualAccessibility(int pid, int& axError);
 }  // namespace native
 

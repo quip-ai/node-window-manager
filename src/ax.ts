@@ -3,7 +3,8 @@
 // Calls for one pid run one at a time in call order; a few may wait, more reject `busy`.
 
 /**
- * - `timeout`: the browser stopped answering, or the call ran past its overall deadline.
+ * - `timeout`: the browser stopped answering, or the call ran past its 5 s deadline
+ *   (axInventory resolves its partial list instead; see AxInventory).
  * - `truncated`: a tree walk hit its node or depth budget before it could prove a
  *   find/focus/read result complete or unique.
  * - `busy`: too many calls already waiting on the same pid.
@@ -37,9 +38,12 @@ export interface IAxElementInfo {
 }
 
 export interface IAxInventoryEntry extends IAxElementInfo {
-  /** Nesting depth below the page's web area. Inventory stops at the walk budget without rejecting. */
+  /** Nesting depth below the page's web area */
   depth: number;
 }
+
+/** Still a plain array. `truncated` is set when the walk hit its budget or the 15 s inventory deadline; the list is then partial. */
+export type AxInventory = IAxInventoryEntry[] & { truncated?: boolean };
 
 export type AxDialogState =
   | { kind: "none" }
@@ -172,9 +176,13 @@ export interface IAx {
   axFocusDocument(pid: number): Promise<boolean>;
   /** The only call that returns a field value; null when the element has none or is a password field. Rejects `ambiguous` like axFocus. */
   axReadValue(pid: number, query: AxQuery): Promise<string | null>;
-  /** Presses the browser's own leave dialog on the observed window; never a page-modal alert or confirm */
+  /**
+   * Presses the browser's own leave dialog on the observed window; never a page-modal alert or confirm.
+   * Rejects `ambiguous` when a dialog window sits over the observed window and another browser window
+   * at once (macOS), since it can't be tied to either; observe reports no dialog then.
+   */
   axPressDialogButton(pid: number, which: "leave" | "stay"): Promise<boolean>;
-  axInventory(pid: number): Promise<IAxInventoryEntry[]>;
+  axInventory(pid: number): Promise<AxInventory>;
   axSetManualAccessibility(pid: number): Promise<IAxManualAccessibilityResult>;
 }
 

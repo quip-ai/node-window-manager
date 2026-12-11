@@ -31,11 +31,13 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Elem = ComPtr<IUIAutomationElement>;
 
-constexpr int kMaxDepth = 40;
+constexpr int kMaxDepth = 64;
 constexpr int kMaxNodes = 20000;
 constexpr int kDialogDepth = 8;
 constexpr int kDialogNodes = 120;
 constexpr ULONGLONG kCallDeadlineMs = 5000;
+// Inventory is a diagnostic over the whole page and returns what it has when time runs out
+constexpr ULONGLONG kInventoryDeadlineMs = 15000;
 constexpr DWORD kProviderTimeoutMs = 1500;
 constexpr size_t kLabelMax = 80;
 constexpr size_t kInventoryLabelMax = 40;
@@ -293,13 +295,10 @@ struct Budget {
 
 bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, const Visitor& visit) {
   if (s.expired()) return false;
+  // Reached only when the walk still has this node to visit
   if (b.nodes <= 0) {
     b.truncated = true;
     return false;
-  }
-  if (depth > b.depth) {
-    b.truncated = true;
-    return true;
   }
   b.nodes--;
   std::string role = roleOf(s, el.Get());
@@ -309,6 +308,11 @@ bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, cons
 
   Elem child;
   s.note(s.walker->GetFirstChildElement(el.Get(), child.GetAddressOf()));
+  if (depth >= b.depth) {
+    // A leaf at the limit loses nothing; only children left unvisited make the walk partial
+    if (child) b.truncated = true;
+    return true;
+  }
   path.push_back(role);
   bool go = true;
   while (go && child) {
@@ -815,22 +819,24 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
   return Err::None;
 }
 
-Err inventory(int pid, std::vector<ElementInfo>& out) {
+Err inventory(int pid, Inventory& out) {
   ComScope com;
   Session s;
   if (Err e = begin(s, pid); e != Err::None) return e;
+  s.deadline = GetTickCount64() + kInventoryDeadlineMs;
   Primary p;
   if (Err e = scanApp(s, pid, p, true); e != Err::None) return e;
   if (!p.hwnd) return Err::NoWindow;
-  if (!p.mainDoc) return Err::NotFound;
-  walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int depth, const Path&) {
+  if (!p.mainDoc) return p.truncated ? Err::Truncated : Err::NotFound;
+  bool cut = walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int depth, const Path&) {
     if (!controlRoles().count(role) && !inventoryOnlyRoles().count(role)) return Visit::Descend;
     ElementInfo info = describe(s, el.Get(), role, kInventoryLabelMax);
     info.depth = depth;
-    out.push_back(std::move(info));
+    out.items.push_back(std::move(info));
     return Visit::Descend;
   });
-  return sessionError(s);
+  out.truncated = cut || s.timedOut;
+  return Err::None;
 }
 
 // UIA needs no per-app switch; Chromium turns its tree on when a UIA client connects
