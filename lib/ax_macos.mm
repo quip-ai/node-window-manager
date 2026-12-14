@@ -681,6 +681,12 @@ Err setManualAccessibility(int pid, int& axError) {
     App app;
     if (Err e = openApp(pid, app); e != Err::None) return e;
     axError = static_cast<int>(AXUIElementSetAttributeValue(app.el.el(), CFSTR("AXManualAccessibility"), kCFBooleanTrue));
+    // Chrome rejects AXManualAccessibility as unsupported and builds its page tree only for
+    // the attribute VoiceOver sets. Chrome answers that one with "not implemented" while
+    // still acting on it, so axError stays non-zero even when the tree appears.
+    if (axError != kAXErrorSuccess) {
+      axError = static_cast<int>(AXUIElementSetAttributeValue(app.el.el(), CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue));
+    }
     return Err::None;
   });
 }
