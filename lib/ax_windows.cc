@@ -84,7 +84,7 @@ struct Session {
   ComPtr<IUIAutomationTreeWalker> walker;
   ULONGLONG deadline = 0;
   bool timedOut = false;
-  bool outOfNodes = false;
+  bool incomplete = false;
 
   bool expired() {
     if (GetTickCount64() > deadline) timedOut = true;
@@ -273,7 +273,7 @@ struct Budget {
 };
 
 bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, const Visitor& visit) {
-  if (b.nodes <= 0) s.outOfNodes = true;
+  if (b.nodes <= 0) s.incomplete = true;
   if (s.expired() || b.nodes <= 0) return false;
   if (depth > b.depth) return true;
   b.nodes--;
@@ -282,15 +282,16 @@ bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, cons
   if (v == Visit::Stop) return false;
   if (v == Visit::Skip) return true;
 
+  // A list redrawing mid-walk drops elements, and the rest of the siblings with them
   Elem child;
-  s.note(s.walker->GetFirstChildElement(el.Get(), child.GetAddressOf()));
+  if (FAILED(s.note(s.walker->GetFirstChildElement(el.Get(), child.GetAddressOf())))) s.incomplete = true;
   path.push_back(role);
   bool go = true;
   while (go && child) {
     go = walkNode(s, b, child, depth + 1, path, visit);
     if (!go) break;
     Elem next;
-    s.note(s.walker->GetNextSiblingElement(child.Get(), next.GetAddressOf()));
+    if (FAILED(s.note(s.walker->GetNextSiblingElement(child.Get(), next.GetAddressOf())))) s.incomplete = true;
     child = next;
   }
   path.pop_back();
@@ -586,7 +587,7 @@ Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>
   if (!p.hwnd) return Err::NoWindow;
   if (q.kind == Query::Kind::Anchored) return findAnchored(s, p, q, out);
   // Dialog scans use small budgets of their own; only this walk running out counts
-  s.outOfNodes = false;
+  s.incomplete = false;
   if (p.mainDoc) {
     walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
       if (matches(s, q, el.Get(), role)) {
@@ -761,7 +762,7 @@ Err pressOption(int pid, const Query& q, bool& pressed) {
   if (Err e = begin(s, pid); e != Err::None) return e;
   std::vector<Match> found;
   if (Err e = findIn(s, pid, q, 2, found); e != Err::None) return e;
-  if (s.outOfNodes) return Err::Failed;
+  if (s.incomplete) return Err::Failed;
   if (found.empty()) return Err::NotFound;
   if (found.size() > 1) return Err::Ambiguous;
   ComPtr<IUIAutomationInvokePattern> invoke;

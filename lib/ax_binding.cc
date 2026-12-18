@@ -269,7 +269,7 @@ Napi::Value axPressOption(const Napi::CallbackInfo& info) {
   int pid;
   Query q;
   if (!readPid(info, pid) || info.Length() < 2 || !readQuery(info[1], q)) return reject(env, Err::Failed);
-  if (q.kind != Query::Kind::RoleLabel || q.role != "AXMenuItem") return reject(env, Err::Failed);
+  if (q.kind != Query::Kind::RoleLabel || q.role != "AXMenuItem" || isBlank(q.label)) return reject(env, Err::Failed);
   return start<bool>(
       env, [pid, q](bool& r) { return native::pressOption(pid, q, r); },
       [](Napi::Env e, const bool& r) -> Napi::Value { return Napi::Boolean::New(e, r); });

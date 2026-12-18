@@ -158,7 +158,7 @@ export interface IAx {
   axReadValue(pid: number, query: AxQuery): Promise<string | null>;
   /** Presses the browser's own leave dialog; never a page-modal alert or confirm */
   axPressDialogButton(pid: number, which: "leave" | "stay"): Promise<boolean>;
-  /** Presses the one AXMenuItem matching a role+label query (label compared trimmed), such as a suggestion list entry. Rejects `failed` for any other query or when the page walk ran out of nodes, `not_found`/`ambiguous` like axFocus. Resolves false when the browser refused the press. */
+  /** Presses the one AXMenuItem matching a role+label query (label compared trimmed), such as a suggestion list entry. Rejects `failed` for any other query or when the page could not be walked whole, `not_found`/`ambiguous` like axFocus. Resolves false when the browser refused the press. */
   axPressOption(pid: number, query: AxQuery): Promise<boolean>;
   axInventory(pid: number): Promise<IAxInventoryEntry[]>;
   axSetManualAccessibility(pid: number): Promise<IAxManualAccessibilityResult>;
