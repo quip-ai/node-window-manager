@@ -90,6 +90,9 @@ Err focusDocument(int pid, bool& focusedMatches);
 // Resolves to nullopt when the element exists but has no string value.
 Err readValue(int pid, const Query& q, std::optional<std::string>& value);
 Err pressDialogButton(int pid, DialogButton which, bool& pressed);
+// Presses the one AXMenuItem a role+label query matches, such as a page's suggestion list entry.
+// Fails when the page walk ran out of nodes, since an unseen second match would make one look unique.
+Err pressOption(int pid, const Query& q, bool& pressed);
 Err inventory(int pid, std::vector<ElementInfo>& out);
 Err setManualAccessibility(int pid, int& axError);
 }  // namespace native

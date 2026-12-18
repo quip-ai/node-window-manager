@@ -263,6 +263,18 @@ Napi::Value axPressDialogButton(const Napi::CallbackInfo& info) {
       [](Napi::Env e, const bool& r) -> Napi::Value { return Napi::Boolean::New(e, r); });
 }
 
+// Only a role+label query for a menu item: an id or anchored query could reach any control
+Napi::Value axPressOption(const Napi::CallbackInfo& info) {
+  auto env = info.Env();
+  int pid;
+  Query q;
+  if (!readPid(info, pid) || info.Length() < 2 || !readQuery(info[1], q)) return reject(env, Err::Failed);
+  if (q.kind != Query::Kind::RoleLabel || q.role != "AXMenuItem") return reject(env, Err::Failed);
+  return start<bool>(
+      env, [pid, q](bool& r) { return native::pressOption(pid, q, r); },
+      [](Napi::Env e, const bool& r) -> Napi::Value { return Napi::Boolean::New(e, r); });
+}
+
 Napi::Value axInventory(const Napi::CallbackInfo& info) {
   auto env = info.Env();
   int pid;
@@ -309,6 +321,7 @@ void Register(Napi::Env env, Napi::Object exports) {
   exports.Set("axFocusDocument", Napi::Function::New(env, axFocusDocument));
   exports.Set("axReadValue", Napi::Function::New(env, axReadValue));
   exports.Set("axPressDialogButton", Napi::Function::New(env, axPressDialogButton));
+  exports.Set("axPressOption", Napi::Function::New(env, axPressOption));
   exports.Set("axInventory", Napi::Function::New(env, axInventory));
   exports.Set("axSetManualAccessibility", Napi::Function::New(env, axSetManualAccessibility));
   exports.Set("axIsTrusted", Napi::Function::New(env, axIsTrusted));

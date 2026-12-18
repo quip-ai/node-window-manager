@@ -10,6 +10,7 @@ const AX_METHODS = [
     "axFocusDocument",
     "axReadValue",
     "axPressDialogButton",
+    "axPressOption",
     "axInventory",
     "axSetManualAccessibility"
 ];
