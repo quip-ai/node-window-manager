@@ -70,6 +70,7 @@ class Ref {
 struct Ctx {
   bool timedOut = false;
   bool apiDisabled = false;
+  bool incomplete = false;
 };
 
 struct Budget {
@@ -155,6 +156,7 @@ using Visitor = std::function<Visit(AXUIElementRef el, const std::string& role, 
 
 // Returns false once the walk must stop everywhere (visitor stop, timeout, node budget)
 bool walkNode(Ctx& ctx, Budget& b, AXUIElementRef el, int depth, Path& path, const Visitor& visit) {
+  if (b.nodes <= 0) ctx.incomplete = true;
   if (ctx.timedOut || b.nodes <= 0) return false;
   if (depth > b.depth) return true;
   b.nodes--;
@@ -509,6 +511,8 @@ Err findIn(App& app, const Query& q, size_t limit, std::vector<Match>& out) {
   if (Err e = scanApp(app, p, true); e != Err::None) return e;
   if (!p.window) return Err::NoWindow;
   if (q.kind == Query::Kind::Anchored) return findAnchored(app, p, q, out);
+  // Dialog scans use small budgets of their own; only this walk running out counts
+  app.ctx.incomplete = false;
   if (p.mainWeb) {
     walk(app.ctx, fullBudget(), p.mainWeb.el(), [&](AXUIElementRef el, const std::string& role, int, const Path&) {
       if (matches(app.ctx, q, el, role)) {
@@ -650,6 +654,22 @@ Err pressDialogButton(int pid, DialogButton which, bool& pressed) {
     const Ref& button = which == DialogButton::Leave ? d->leave : d->stay;
     if (!button) return Err::NotFound;
     AXError r = AXUIElementPerformAction(button.el(), kAXPressAction);
+    if (r == kAXErrorCannotComplete) return Err::Timeout;
+    pressed = r == kAXErrorSuccess;
+    return Err::None;
+  });
+}
+
+Err pressOption(int pid, const Query& q, bool& pressed) {
+  return guarded([&]() -> Err {
+    App app;
+    if (Err e = openApp(pid, app); e != Err::None) return e;
+    std::vector<Match> found;
+    if (Err e = findIn(app, q, 2, found); e != Err::None) return e;
+    if (app.ctx.incomplete) return Err::Failed;
+    if (found.empty()) return Err::NotFound;
+    if (found.size() > 1) return Err::Ambiguous;
+    AXError r = AXUIElementPerformAction(found[0].el.el(), kAXPressAction);
     if (r == kAXErrorCannotComplete) return Err::Timeout;
     pressed = r == kAXErrorSuccess;
     return Err::None;
