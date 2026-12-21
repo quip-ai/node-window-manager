@@ -54,7 +54,8 @@ export interface IAxObservation {
 }
 
 /**
- * - `{ id }` / `{ idPrefix }`: HTML id (prefix) match.
+ * - `{ id }` / `{ idPrefix }`: HTML id (prefix) match. Windows searches the UIA raw view, since
+ *   Chrome leaves plain divs with an id out of the control view.
  * - `{ role, label }`: role plus control label (title, then description, then placeholder),
  *   compared trimmed and whole. `{ role, labelPrefix }`: the trimmed label starts with the
  *   trimmed prefix, for labels with trailing state (an open dropdown's options, a weekday).
