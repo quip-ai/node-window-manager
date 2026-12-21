@@ -85,6 +85,8 @@ struct Session {
   ULONGLONG deadline = 0;
   bool timedOut = false;
   bool incomplete = false;
+  // A step to a child or sibling failed, as when the page redraws mid-walk
+  bool walkBroken = false;
 
   bool expired() {
     if (GetTickCount64() > deadline) timedOut = true;
@@ -284,14 +286,14 @@ bool walkNode(Session& s, Budget& b, const Elem& el, int depth, Path& path, cons
 
   // A list redrawing mid-walk drops elements, and the rest of the siblings with them
   Elem child;
-  if (FAILED(s.note(s.walker->GetFirstChildElement(el.Get(), child.GetAddressOf())))) s.incomplete = true;
+  if (FAILED(s.note(s.walker->GetFirstChildElement(el.Get(), child.GetAddressOf())))) s.walkBroken = true;
   path.push_back(role);
   bool go = true;
   while (go && child) {
     go = walkNode(s, b, child, depth + 1, path, visit);
     if (!go) break;
     Elem next;
-    if (FAILED(s.note(s.walker->GetNextSiblingElement(child.Get(), next.GetAddressOf())))) s.incomplete = true;
+    if (FAILED(s.note(s.walker->GetNextSiblingElement(child.Get(), next.GetAddressOf())))) s.walkBroken = true;
     child = next;
   }
   path.pop_back();
@@ -588,6 +590,7 @@ Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>
   if (q.kind == Query::Kind::Anchored) return findAnchored(s, p, q, out);
   // Dialog scans use small budgets of their own; only this walk running out counts
   s.incomplete = false;
+  s.walkBroken = false;
   if (p.mainDoc) {
     walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
       if (matches(s, q, el.Get(), role)) {
@@ -763,7 +766,8 @@ Err pressOption(int pid, const Query& q, bool& pressed) {
   std::vector<Match> found;
   if (Err e = findIn(s, pid, q, 2, found); e != Err::None) return e;
   if (s.incomplete) return Err::Failed;
-  if (found.empty()) return Err::NotFound;
+  // Treated like a list that moved, which callers may look for again; nothing was pressed
+  if (s.walkBroken || found.empty()) return Err::NotFound;
   if (found.size() > 1) return Err::Ambiguous;
   ComPtr<IUIAutomationInvokePattern> invoke;
   HRESULT hr = s.note(found[0].el->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern),
