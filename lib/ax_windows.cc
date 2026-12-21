@@ -1,6 +1,7 @@
 // Accessibility sensor for browsers on Windows, over the COM UI Automation
 // client. Mirrors ax_macos.mm: reads only the browser's foreground window and any
-// dialog windows, enters page content only for find/inventory, reports controls only.
+// dialog windows, enters page content only for find/inventory, walks the control view
+// except for id lookups, which search the raw view (see findInRawView).
 // Not compiled or run in development; see the assumptions listed with the piece.
 #include <windows.h>
 
@@ -36,14 +37,25 @@ constexpr int kDialogDepth = 8;
 constexpr int kDialogNodes = 120;
 constexpr ULONGLONG kCallDeadlineMs = 5000;
 constexpr DWORD kProviderTimeoutMs = 1500;
+constexpr DWORD kIdSearchTimeoutMs = 4000;
+constexpr ULONGLONG kDescribeReserveMs = 500;
+constexpr ULONGLONG kMinIdSearchMs = 1000;
 constexpr size_t kLabelMax = 80;
 constexpr size_t kInventoryLabelMax = 40;
 constexpr HRESULT kUiaTimeout = static_cast<HRESULT>(0x80131505L);
+// PropertyConditionFlags_MatchSubstring, which some SDK headers do not name
+constexpr int kMatchSubstring = 0x2;
 
-// Owns a BSTR returned by UIA
+// Owns a BSTR returned by UIA, or one made here to pass in
 class Bstr {
  public:
   Bstr() = default;
+  explicit Bstr(const std::string& utf8) {
+    int len = static_cast<int>(utf8.size());
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), len, nullptr, 0);
+    b_ = SysAllocStringLen(nullptr, static_cast<UINT>(wlen));
+    if (b_ && wlen > 0) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), len, b_, wlen);
+  }
   Bstr(const Bstr&) = delete;
   Bstr& operator=(const Bstr&) = delete;
   ~Bstr() { SysFreeString(b_); }
@@ -62,6 +74,7 @@ class Bstr {
     return out;
   }
   int length() const { return b_ ? static_cast<int>(SysStringLen(b_)) : 0; }
+  BSTR get() const { return b_; }
 
  private:
   BSTR b_ = nullptr;
@@ -538,20 +551,130 @@ bool labelMatches(Session& s, IUIAutomationElement* el, const Query& q) {
   return q.labelPrefix ? startsWith(have, want) : have == want;
 }
 
+bool isIdQuery(const Query& q) { return q.kind == Query::Kind::Id || q.kind == Query::Kind::IdPrefix; }
+
+bool idMatches(const Query& q, const std::string& id) {
+  if (id.empty()) return false;
+  return q.kind == Query::Kind::Id ? id == q.id : startsWith(id, q.id);
+}
+
 bool matches(Session& s, const Query& q, IUIAutomationElement* el, const std::string& role) {
   if (q.kind == Query::Kind::RoleLabel) {
     if (!roleMatches(q.role, role)) return false;
     return labelMatches(s, el, q);
   }
-  auto id = autoIdOf(s, el);
-  if (!id) return false;
-  return q.kind == Query::Kind::Id ? *id == q.id : startsWith(*id, q.id);
+  return idMatches(q, autoIdOf(s, el).value_or(""));
 }
 
 struct Match {
   Elem el;
   ElementInfo info;
 };
+
+// A search over a large page can outlast the short provider timeout openSession sets
+class LongTransaction {
+ public:
+  LongTransaction(Session& s, DWORD ms) {
+#ifdef __IUIAutomation2_INTERFACE_DEFINED__
+    if (SUCCEEDED(s.uia.As(&uia2_)) && SUCCEEDED(uia2_->get_TransactionTimeout(&saved_))) {
+      uia2_->put_TransactionTimeout(ms);
+    } else {
+      uia2_.Reset();
+    }
+#else
+    (void)s;
+    (void)ms;
+#endif
+  }
+  LongTransaction(const LongTransaction&) = delete;
+  LongTransaction& operator=(const LongTransaction&) = delete;
+  ~LongTransaction() {
+#ifdef __IUIAutomation2_INTERFACE_DEFINED__
+    if (uia2_) uia2_->put_TransactionTimeout(saved_);
+#endif
+  }
+
+ private:
+#ifdef __IUIAutomation2_INTERFACE_DEFINED__
+  ComPtr<IUIAutomation2> uia2_;
+  DWORD saved_ = 0;
+#endif
+};
+
+// A prefix search needs substring matching, which needs IUIAutomation6 (Windows 10 1809); without it the condition
+// is null and the caller walks instead. The substring only narrows the search; idMatches still decides.
+ComPtr<IUIAutomationCondition> idCondition(Session& s, const Query& q) {
+  Bstr want(q.id);
+  VARIANT v;
+  VariantInit(&v);
+  v.vt = VT_BSTR;
+  v.bstrVal = want.get();
+  ComPtr<IUIAutomationCondition> cond;
+  if (q.kind == Query::Kind::Id) {
+    s.note(s.uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, cond.GetAddressOf()));
+    return cond;
+  }
+#ifdef __IUIAutomation6_INTERFACE_DEFINED__
+  ComPtr<IUIAutomation6> uia6;
+  if (SUCCEEDED(s.uia.As(&uia6))) {
+    s.note(s.uia->CreatePropertyConditionEx(UIA_AutomationIdPropertyId, v,
+                                            static_cast<PropertyConditionFlags>(kMatchSubstring), cond.GetAddressOf()));
+  }
+#endif
+  return cond;
+}
+
+// Chrome leaves generic divs out of the control view even when they carry an HTML id, which it reports as the
+// AutomationId; the raw view keeps them. Returns false when the search did not run; the caller walks unless that
+// was a timeout.
+bool findInRawView(Session& s, const Elem& doc, const Query& q, size_t limit, std::vector<Match>& out) {
+  // The walk never matched an empty id, and an empty prefix matches every id, which is left to the walk
+  if (q.id.empty()) return q.kind == Query::Kind::Id;
+  ULONGLONG now = GetTickCount64();
+  ULONGLONG left = s.deadline > now ? s.deadline - now : 0;
+  // A search with less time than this would run past the deadline before its hits were described
+  if (left < kMinIdSearchMs + kDescribeReserveMs) {
+    s.timedOut = true;
+    return false;
+  }
+  DWORD searchMs = static_cast<DWORD>(std::min<ULONGLONG>(kIdSearchTimeoutMs, left - kDescribeReserveMs));
+  ComPtr<IUIAutomationCondition> raw;
+  ComPtr<IUIAutomationCacheRequest> cr;
+  if (FAILED(s.note(s.uia->get_RawViewCondition(raw.GetAddressOf()))) || !raw) return false;
+  if (FAILED(s.note(s.uia->CreateCacheRequest(cr.GetAddressOf()))) || !cr) return false;
+  if (FAILED(s.note(cr->put_TreeFilter(raw.Get()))) || FAILED(s.note(cr->put_TreeScope(TreeScope_Element))) ||
+      FAILED(s.note(cr->AddProperty(UIA_AutomationIdPropertyId)))) {
+    return false;
+  }
+  ComPtr<IUIAutomationCondition> cond = idCondition(s, q);
+  if (!cond) return false;
+  ComPtr<IUIAutomationElementArray> found;
+  HRESULT hr;
+  {
+    LongTransaction longer(s, searchMs);
+    hr = s.note(doc->FindAllBuildCache(TreeScope_Subtree, cond.Get(), cr.Get(), found.GetAddressOf()));
+  }
+  if (FAILED(hr)) return false;
+  // No matches comes back as a null array
+  if (!found) return true;
+  int n = 0;
+  if (FAILED(s.note(found->get_Length(&n)))) return false;
+  // No deadline check here: the search succeeded, and dropping its hits would turn a find into a timeout
+  for (int i = 0; i < n && out.size() < limit; i++) {
+    Elem el;
+    if (FAILED(s.note(found->GetElement(i, el.GetAddressOf()))) || !el) {
+      s.walkBroken = true;
+      continue;
+    }
+    Bstr cached;
+    std::string id = SUCCEEDED(s.note(el->get_CachedAutomationId(cached.put())))
+                         ? cached.utf8()
+                         : autoIdOf(s, el.Get()).value_or("");
+    if (!idMatches(q, id)) continue;
+    out.push_back({el, describe(s, el.Get(), roleOf(s, el.Get()), kLabelMax)});
+  }
+  return true;
+}
 
 // One pre-order pass over the control view: keeps the last nth candidates, snapshots the nth-nearest when the
 // anchor shows up, and keeps walking only to catch a second anchor
@@ -591,15 +714,15 @@ Err findIn(Session& s, int pid, const Query& q, size_t limit, std::vector<Match>
   // Dialog scans use small budgets of their own; only this walk running out counts
   s.incomplete = false;
   s.walkBroken = false;
-  if (p.mainDoc) {
-    walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
-      if (matches(s, q, el.Get(), role)) {
-        out.push_back({el, describe(s, el.Get(), role, kLabelMax)});
-        if (out.size() >= limit) return Visit::Stop;
-      }
-      return Visit::Descend;
-    });
-  }
+  if (!p.mainDoc) return sessionError(s);
+  if (isIdQuery(q) && (findInRawView(s, p.mainDoc, q, limit, out) || s.timedOut)) return sessionError(s);
+  walk(s, fullBudget(), p.mainDoc, [&](const Elem& el, const std::string& role, int, const Path&) {
+    if (matches(s, q, el.Get(), role)) {
+      out.push_back({el, describe(s, el.Get(), role, kLabelMax)});
+      if (out.size() >= limit) return Visit::Stop;
+    }
+    return Visit::Descend;
+  });
   return sessionError(s);
 }
 
