@@ -38,10 +38,12 @@ constexpr int kDialogNodes = 120;
 constexpr ULONGLONG kCallDeadlineMs = 5000;
 constexpr DWORD kProviderTimeoutMs = 1500;
 constexpr DWORD kIdSearchTimeoutMs = 4000;
+constexpr ULONGLONG kDescribeReserveMs = 500;
+constexpr ULONGLONG kMinIdSearchMs = 1000;
 constexpr size_t kLabelMax = 80;
 constexpr size_t kInventoryLabelMax = 40;
 constexpr HRESULT kUiaTimeout = static_cast<HRESULT>(0x80131505L);
-// PropertyConditionFlags_MatchSubstring, which older SDK headers do not name. Windows before 1809 rejects it.
+// PropertyConditionFlags_MatchSubstring, which some SDK headers do not name
 constexpr int kMatchSubstring = 0x2;
 
 // Owns a BSTR returned by UIA, or one made here to pass in
@@ -569,20 +571,19 @@ struct Match {
   ElementInfo info;
 };
 
-// One FindAll is one UIA transaction, which on a large page can outlast the short per-call timeout. Stays inside
-// what is left of the call deadline.
+// A search over a large page can outlast the short provider timeout openSession sets
 class LongTransaction {
  public:
-  explicit LongTransaction(Session& s) {
+  LongTransaction(Session& s, DWORD ms) {
 #ifdef __IUIAutomation2_INTERFACE_DEFINED__
-    ULONGLONG now = GetTickCount64();
-    ULONGLONG left = s.deadline > now ? s.deadline - now : 0;
-    ULONGLONG ms = std::max<ULONGLONG>(kProviderTimeoutMs, std::min<ULONGLONG>(kIdSearchTimeoutMs, left));
     if (SUCCEEDED(s.uia.As(&uia2_)) && SUCCEEDED(uia2_->get_TransactionTimeout(&saved_))) {
-      uia2_->put_TransactionTimeout(static_cast<DWORD>(ms));
+      uia2_->put_TransactionTimeout(ms);
     } else {
       uia2_.Reset();
     }
+#else
+    (void)s;
+    (void)ms;
 #endif
   }
   LongTransaction(const LongTransaction&) = delete;
@@ -600,7 +601,8 @@ class LongTransaction {
 #endif
 };
 
-// The substring match only narrows the search; idMatches still decides
+// A prefix search needs substring matching, which needs IUIAutomation6 (Windows 10 1809); without it the condition
+// is null and the caller walks instead. The substring only narrows the search; idMatches still decides.
 ComPtr<IUIAutomationCondition> idCondition(Session& s, const Query& q) {
   Bstr want(q.id);
   VARIANT v;
@@ -612,28 +614,30 @@ ComPtr<IUIAutomationCondition> idCondition(Session& s, const Query& q) {
     s.note(s.uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, cond.GetAddressOf()));
     return cond;
   }
-  if (!q.id.empty() &&
-      SUCCEEDED(s.note(s.uia->CreatePropertyConditionEx(UIA_AutomationIdPropertyId, v,
-                                                        static_cast<PropertyConditionFlags>(kMatchSubstring),
-                                                        cond.GetAddressOf()))) &&
-      cond) {
-    return cond;
+#ifdef __IUIAutomation6_INTERFACE_DEFINED__
+  ComPtr<IUIAutomation6> uia6;
+  if (SUCCEEDED(s.uia.As(&uia6))) {
+    s.note(s.uia->CreatePropertyConditionEx(UIA_AutomationIdPropertyId, v,
+                                            static_cast<PropertyConditionFlags>(kMatchSubstring), cond.GetAddressOf()));
   }
-  Bstr none("");
-  v.bstrVal = none.get();
-  ComPtr<IUIAutomationCondition> noId;
-  cond.Reset();
-  if (SUCCEEDED(s.note(s.uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, noId.GetAddressOf()))) &&
-      noId) {
-    s.note(s.uia->CreateNotCondition(noId.Get(), cond.GetAddressOf()));
-  }
+#endif
   return cond;
 }
 
 // Chrome leaves generic divs out of the control view even when they carry an HTML id, which it reports as the
-// AutomationId; the raw view keeps them. Returns false when the search could not run, so the caller can walk instead.
+// AutomationId; the raw view keeps them. Returns false when the search did not run; the caller walks unless that
+// was a timeout.
 bool findInRawView(Session& s, const Elem& doc, const Query& q, size_t limit, std::vector<Match>& out) {
-  if (s.expired()) return false;
+  // The walk never matched an empty id, and an empty prefix matches every id, which is left to the walk
+  if (q.id.empty()) return q.kind == Query::Kind::Id;
+  ULONGLONG now = GetTickCount64();
+  ULONGLONG left = s.deadline > now ? s.deadline - now : 0;
+  // A search with less time than this would run past the deadline before its hits were described
+  if (left < kMinIdSearchMs + kDescribeReserveMs) {
+    s.timedOut = true;
+    return false;
+  }
+  DWORD searchMs = static_cast<DWORD>(std::min<ULONGLONG>(kIdSearchTimeoutMs, left - kDescribeReserveMs));
   ComPtr<IUIAutomationCondition> raw;
   ComPtr<IUIAutomationCacheRequest> cr;
   if (FAILED(s.note(s.uia->get_RawViewCondition(raw.GetAddressOf()))) || !raw) return false;
@@ -647,7 +651,7 @@ bool findInRawView(Session& s, const Elem& doc, const Query& q, size_t limit, st
   ComPtr<IUIAutomationElementArray> found;
   HRESULT hr;
   {
-    LongTransaction longer(s);
+    LongTransaction longer(s, searchMs);
     hr = s.note(doc->FindAllBuildCache(TreeScope_Subtree, cond.Get(), cr.Get(), found.GetAddressOf()));
   }
   if (FAILED(hr)) return false;
@@ -655,11 +659,18 @@ bool findInRawView(Session& s, const Elem& doc, const Query& q, size_t limit, st
   if (!found) return true;
   int n = 0;
   if (FAILED(s.note(found->get_Length(&n)))) return false;
-  for (int i = 0; i < n && out.size() < limit && !s.expired(); i++) {
+  // No deadline check here: the search succeeded, and dropping its hits would turn a find into a timeout
+  for (int i = 0; i < n && out.size() < limit; i++) {
     Elem el;
-    if (FAILED(s.note(found->GetElement(i, el.GetAddressOf()))) || !el) continue;
-    Bstr id;
-    if (FAILED(s.note(el->get_CachedAutomationId(id.put()))) || !idMatches(q, id.utf8())) continue;
+    if (FAILED(s.note(found->GetElement(i, el.GetAddressOf()))) || !el) {
+      s.walkBroken = true;
+      continue;
+    }
+    Bstr cached;
+    std::string id = SUCCEEDED(s.note(el->get_CachedAutomationId(cached.put())))
+                         ? cached.utf8()
+                         : autoIdOf(s, el.Get()).value_or("");
+    if (!idMatches(q, id)) continue;
     out.push_back({el, describe(s, el.Get(), roleOf(s, el.Get()), kLabelMax)});
   }
   return true;
