@@ -220,15 +220,20 @@ std::optional<std::string> nameOf(Session& s, IUIAutomationElement* el) {
   return out;
 }
 
-// Chromium puts an input's placeholder in HelpText, not Name, so a box labelled
-// only by its placeholder has no name. Read as the label then, as macOS does.
-std::optional<std::string> labelOf(Session& s, IUIAutomationElement* el) {
-  if (auto name = nameOf(s, el)) return name;
+// Chromium reports an input's placeholder as HelpText. macOS gives it as the
+// label when nothing else does, so a box found by placeholder there must be
+// found by HelpText here.
+std::optional<std::string> helpTextOf(Session& s, IUIAutomationElement* el) {
   Bstr b;
   if (FAILED(s.note(el->get_CurrentHelpText(b.put())))) return std::nullopt;
   std::string out = b.utf8();
   if (out.empty()) return std::nullopt;
   return out;
+}
+
+std::optional<std::string> labelOf(Session& s, IUIAutomationElement* el) {
+  if (auto name = nameOf(s, el)) return name;
+  return helpTextOf(s, el);
 }
 
 std::optional<std::string> autoIdOf(Session& s, IUIAutomationElement* el) {
@@ -552,13 +557,16 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
   return other;
 }
 
-// A prefix tolerates names that carry trailing state
+// A prefix tolerates names that carry trailing state. Name or placeholder may
+// match, since a box can have both and pages differ on which one is the label.
 bool labelMatches(Session& s, IUIAutomationElement* el, const Query& q) {
-  auto name = labelOf(s, el);
-  if (!name) return false;
-  std::string have = trim(*name);
   std::string want = trim(q.label);
-  return q.labelPrefix ? startsWith(have, want) : have == want;
+  auto fits = [&](const std::optional<std::string>& text) {
+    if (!text) return false;
+    std::string have = trim(*text);
+    return q.labelPrefix ? startsWith(have, want) : have == want;
+  };
+  return fits(nameOf(s, el)) || fits(helpTextOf(s, el));
 }
 
 bool isIdQuery(const Query& q) { return q.kind == Query::Kind::Id || q.kind == Query::Kind::IdPrefix; }
