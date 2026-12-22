@@ -220,6 +220,22 @@ std::optional<std::string> nameOf(Session& s, IUIAutomationElement* el) {
   return out;
 }
 
+// Chromium reports an input's placeholder as HelpText. macOS gives it as the
+// label when nothing else does, so a box found by placeholder there must be
+// found by HelpText here.
+std::optional<std::string> helpTextOf(Session& s, IUIAutomationElement* el) {
+  Bstr b;
+  if (FAILED(s.note(el->get_CurrentHelpText(b.put())))) return std::nullopt;
+  std::string out = b.utf8();
+  if (out.empty()) return std::nullopt;
+  return out;
+}
+
+std::optional<std::string> labelOf(Session& s, IUIAutomationElement* el) {
+  if (auto name = nameOf(s, el)) return name;
+  return helpTextOf(s, el);
+}
+
 std::optional<std::string> autoIdOf(Session& s, IUIAutomationElement* el) {
   Bstr b;
   if (FAILED(s.note(el->get_CurrentAutomationId(b.put())))) return std::nullopt;
@@ -263,10 +279,9 @@ ElementInfo describe(Session& s, IUIAutomationElement* el, const std::string& ro
   bool tabButton = t == UIA_TabItemControlTypeId;
   if (tabButton) info.subrole = "AXTabButton";
   if (auto id = autoIdOf(s, el)) info.id = truncate(*id, kLabelMax);
-  // WINDOWS-TODO: Chromium and Firefox expose HTML placeholders via UIA HelpText (unverified); add it as a label fallback
   // Tab labels are page titles, which can hold patient names
   if (controlRoles().count(role) && !tabButton) {
-    if (auto label = nameOf(s, el)) info.label = truncate(*label, labelMax);
+    if (auto label = labelOf(s, el)) info.label = truncate(*label, labelMax);
   }
   BOOL b = TRUE;
   s.note(el->get_CurrentIsEnabled(&b));
@@ -542,13 +557,16 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
   return other;
 }
 
-// A prefix tolerates names that carry trailing state
+// A prefix tolerates names that carry trailing state. Name or placeholder may
+// match, since a box can have both and pages differ on which one is the label.
 bool labelMatches(Session& s, IUIAutomationElement* el, const Query& q) {
-  auto name = nameOf(s, el);
-  if (!name) return false;
-  std::string have = trim(*name);
   std::string want = trim(q.label);
-  return q.labelPrefix ? startsWith(have, want) : have == want;
+  auto fits = [&](const std::optional<std::string>& text) {
+    if (!text) return false;
+    std::string have = trim(*text);
+    return q.labelPrefix ? startsWith(have, want) : have == want;
+  };
+  return fits(nameOf(s, el)) || fits(helpTextOf(s, el));
 }
 
 bool isIdQuery(const Query& q) { return q.kind == Query::Kind::Id || q.kind == Query::Kind::IdPrefix; }
