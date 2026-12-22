@@ -220,6 +220,17 @@ std::optional<std::string> nameOf(Session& s, IUIAutomationElement* el) {
   return out;
 }
 
+// Chromium puts an input's placeholder in HelpText, not Name, so a box labelled
+// only by its placeholder has no name. Read as the label then, as macOS does.
+std::optional<std::string> labelOf(Session& s, IUIAutomationElement* el) {
+  if (auto name = nameOf(s, el)) return name;
+  Bstr b;
+  if (FAILED(s.note(el->get_CurrentHelpText(b.put())))) return std::nullopt;
+  std::string out = b.utf8();
+  if (out.empty()) return std::nullopt;
+  return out;
+}
+
 std::optional<std::string> autoIdOf(Session& s, IUIAutomationElement* el) {
   Bstr b;
   if (FAILED(s.note(el->get_CurrentAutomationId(b.put())))) return std::nullopt;
@@ -263,10 +274,9 @@ ElementInfo describe(Session& s, IUIAutomationElement* el, const std::string& ro
   bool tabButton = t == UIA_TabItemControlTypeId;
   if (tabButton) info.subrole = "AXTabButton";
   if (auto id = autoIdOf(s, el)) info.id = truncate(*id, kLabelMax);
-  // WINDOWS-TODO: Chromium and Firefox expose HTML placeholders via UIA HelpText (unverified); add it as a label fallback
   // Tab labels are page titles, which can hold patient names
   if (controlRoles().count(role) && !tabButton) {
-    if (auto label = nameOf(s, el)) info.label = truncate(*label, labelMax);
+    if (auto label = labelOf(s, el)) info.label = truncate(*label, labelMax);
   }
   BOOL b = TRUE;
   s.note(el->get_CurrentIsEnabled(&b));
@@ -544,7 +554,7 @@ const DialogHit* pickDialog(const std::vector<DialogHit>& hits) {
 
 // A prefix tolerates names that carry trailing state
 bool labelMatches(Session& s, IUIAutomationElement* el, const Query& q) {
-  auto name = nameOf(s, el);
+  auto name = labelOf(s, el);
   if (!name) return false;
   std::string have = trim(*name);
   std::string want = trim(q.label);
